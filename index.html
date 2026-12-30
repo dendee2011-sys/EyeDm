@@ -3288,28 +3288,22 @@
                                 setModal({ visible: true, title: "ไม่พบข้อมูล", message: "ไม่พบข้อมูลในหน่วยงานที่เลือก" });
                                 return;
                             }
-                               const BATCH_SIZE = 200;        // ลดจาก 350 -> 200 กัน Firestore หน่วงความเร็ว
-                const IN_CHUNK_SIZE = 30;
-                const QUERY_CONCURRENCY = 3;
-
-                // ตัดจบทันทีเมื่อกดยกเลิก หรือค้างเกิน 25 วินาที (กันค้างเงียบเวลาโควตาเต็ม/เน็ตหลุด)
-                const runGuarded = (promise, ms = 25000, timeoutMsg = 'บันทึกชุดข้อมูลเกิน 25 วินาที — โควตา Write ฟรี (20,000/วัน) อาจเต็ม หรืออินเทอร์เน็ตสะดุด') => {
-                    let timerId, checkId;
-                    const guard = new Promise((_, reject) => {
-                        timerId = setTimeout(() => {
-                            const err = new Error(timeoutMsg);
-                            err.code = 'timeout';
-                            reject(err);
-                        }, ms);
-                        checkId = setInterval(() => {
-                            if (cancelRef.current) reject(new Error('CANCELLED'));
-                        }, 250);
-                    });
-                    return Promise.race([promise, guard]).finally(() => {
-                        clearTimeout(timerId);
-                        clearInterval(checkId);
-                    });
-                };
+                            const BATCH_SIZE = 350;
+                            for (let i = 0; i < snapshot.docs.length; i += BATCH_SIZE) {
+                                const chunk = snapshot.docs.slice(i, i + BATCH_SIZE);
+                                const batch = db.batch();
+                                chunk.forEach(doc => batch.delete(doc.ref));
+                                await withRetry(() => batch.commit());
+                                await sleep(40);
+                            }
+                            invalidatePatientCache();
+                            setModal({ visible: true, title: "ล้างข้อมูลสำเร็จ", message: `ลบข้อมูลเรียบร้อย ${snapshot.docs.length.toLocaleString()} รายการ` });
+                        } catch (e) {
+                            setModal({ visible: true, title: "เกิดข้อผิดพลาด", message: e.message });
+                        }
+                    }
+                });
+            };
 
             return (
                 <div className="max-w-3xl mx-auto pb-20 animate-fade-in text-gray-800">
