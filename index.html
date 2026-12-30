@@ -12,7 +12,7 @@
     <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
     <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
 
-    <!-- Tesseract.js สำหรับ OCR -->
+    <!-- Tesseract.js สำหรับ OCR อ่านเลขบัตรประชาชนจากกล้อง -->
     <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 
     <!-- Barcode & Local QR Code Generator (สร้าง QR ในเครื่อง 100% ตามหลัก PDPA) -->
@@ -24,7 +24,7 @@
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
 
-    <!-- Icons -->
+    <!-- Lucide Icons -->
     <script src="https://unpkg.com/lucide@latest"></script>
 
     <style>
@@ -36,7 +36,7 @@
         .card-hover { transition: all 0.2s; }
         .card-hover:hover { transform: translateY(-2px); box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06); }
         input[type="checkbox"] { accent-color: #2563eb; width: 18px; height: 18px; }
-        .custom-scrollbar::-webkit-scrollbar { width: 6px; }
+        .custom-scrollbar::-webkit-scrollbar { width: 6px; height: 6px; }
         .custom-scrollbar::-webkit-scrollbar-track { background: #f1f1f1; }
         .custom-scrollbar::-webkit-scrollbar-thumb { background: #d1d5db; border-radius: 3px; }
 
@@ -64,11 +64,13 @@
     <script type="text/babel">
         const { useState, useEffect, useMemo, useRef } = React;
 
-        const IDLE_TIMEOUT_MS = 15 * 60 * 1000; // 15 นาที
-        const IDLE_WARN_MS = 60 * 1000; // แจ้งเตือน 60 วินาทีสุดท้าย
+        // ==================== Constants & Utilities ====================
+        const IDLE_TIMEOUT_MS = 15 * 60 * 1000; // 15 นาที (Auto-Logout ตามหลัก PDPA)
+        const IDLE_WARN_MS = 60 * 1000;         // แจ้งเตือนล่วงหน้า 60 วินาทีสุดท้าย
 
         const isFirestoreTimestamp = (v) => v && typeof v === 'object' && typeof v.toDate === 'function';
 
+        // แปลง Date / Firestore Timestamp / string ให้เป็น Date ที่ปลอดภัย
         const safeToDate = (val) => {
             if (!val) return null;
             if (val instanceof Date) return isNaN(val.getTime()) ? null : val;
@@ -80,6 +82,7 @@
             return isNaN(d.getTime()) ? null : d;
         };
 
+        // Deep clone โดยคง Date และ Firestore Timestamp ไว้ไม่ให้เสียรูปแบบ
         const deepCloneKeepDates = (val) => {
             if (val === null || val === undefined || typeof val !== 'object') return val;
             if (val instanceof Date) return new Date(val.getTime());
@@ -94,6 +97,7 @@
 
         const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
+        // ฟังก์ชันลองใหม่แบบ Exponential Backoff สำหรับคำขอที่ล้มเหลวชั่วคราว
         const withRetry = async (fn, maxRetries = 4, shouldAbort = null) => {
             let lastErr;
             for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -119,6 +123,7 @@
             throw lastErr;
         };
 
+        // ป้องกัน XSS เวลาสร้างหน้าใบพิมพ์ HTML
         const escapeHtml = (str) => {
             return String(str ?? '')
                 .replace(/&/g, '&amp;')
@@ -128,14 +133,15 @@
                 .replace(/'/g, '&#39;');
         };
 
+        // ป้องกัน CSV Formula Injection (=, +, -, @, Tab, CR)
         const escapeCsvCell = (val, forceText = false) => {
             let s = val === null || val === undefined ? '' : String(val);
             if (forceText && s && !s.startsWith("'")) s = `'${s}`;
-            // ป้องกัน CSV Formula Injection (=, +, -, @, Tab, CR)
             if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
             return `"${s.replace(/"/g, '""')}"`;
         };
 
+        // ปิดบังเลขบัตรประชาชนบางส่วนบนหน้าจอตามหลัก PDPA
         const maskIdCard = (idCard, shouldMask = true) => {
             const raw = String(idCard || '').replace(/[^0-9]/g, '');
             if (!raw) return 'N/A';
@@ -144,6 +150,17 @@
             return `${'X'.repeat(Math.max(0, raw.length - 3))}${raw.slice(-3)}`;
         };
 
+        // เติมเลข 0 ด้านหน้ารหัสหน่วยงานให้ครบ 5 หลัก (แก้ปัญหา Excel ตัด 03287 -> 3287 หรือ 3287.0)
+        const normalizeAgencyCode = (code) => {
+            if (code === undefined || code === null) return 'IMPORT';
+            let s = String(code).trim();
+            if (!s || s.toUpperCase() === 'IMPORT') return 'IMPORT';
+            if (/^\d+\.0+$/.test(s)) s = s.split('.')[0];
+            if (/^\d{1,4}$/.test(s)) return s.padStart(5, '0');
+            return s;
+        };
+
+        // แปลงรูปแบบระยะเวลาเป็นเบาหวาน ("0.10" = 10 เดือน, "5" = 5 ปี)
         const formatDM = (dmYears, full = false) => {
             if (dmYears === undefined || dmYears === null || dmYears === '' || dmYears === "-") return '-';
             const dmStr = dmYears.toString();
@@ -169,6 +186,7 @@
             return toIsoDate(d);
         };
 
+        // ตรวจสอบหลักตรวจสอบ (Check Digit) เลขบัตรประชาชนไทย 13 หลัก
         const validateThaiID = (id) => {
             const clean = String(id || '').replace(/[^0-9]/g, '');
             if (clean.length !== 13) return false;
@@ -180,6 +198,32 @@
             return checkDigit === parseInt(clean.charAt(12), 10);
         };
 
+        // แยกคอลัมน์ในหนึ่งบรรทัด CSV รองรับเครื่องหมายคำพูดและ "" ด้านใน
+        const splitCSVLine = (line) => {
+            const result = [];
+            let current = '';
+            let inQuotes = false;
+            for (let i = 0; i < line.length; i++) {
+                const ch = line[i];
+                if (ch === '"') {
+                    if (inQuotes && line[i + 1] === '"') {
+                        current += '"';
+                        i++;
+                    } else {
+                        inQuotes = !inQuotes;
+                    }
+                } else if (ch === ',' && !inQuotes) {
+                    result.push(current.trim());
+                    current = '';
+                } else {
+                    current += ch;
+                }
+            }
+            result.push(current.trim());
+            return result;
+        };
+
+        // ==================== Firebase Initialization ====================
         const firebaseConfig = {
             apiKey: "AIzaSyDSrwl70tNecZ9o6PftgkzEJTPa3jG-95k",
             authDomain: "eyedm3-2e4a7.firebaseapp.com",
@@ -210,6 +254,7 @@
             return db.collection(`artifacts/${APP_ID}/public/data/${collectionName}`);
         };
 
+        // ==================== Static Reference Data ====================
         const VA_OPTIONS = [
             "20/20 (6/6) (ปกติ)", "20/25 (6/7.5)", "20/30 (6/9)", "20/40 (6/12)", "20/50 (6/15)",
             "20/70 (6/21)", "20/100 (6/30)", "20/200 (6/60)", "20/400 (6/120)",
@@ -271,10 +316,7 @@
             'lastVaRight', 'lastVaLeft', 'lastHba1c', 'lastBp'
         ];
 
-        const getTodayStr = () => {
-            const now = new Date();
-            return toIsoDate(now);
-        };
+        const getTodayStr = () => toIsoDate(new Date());
 
         const getGenderFromName = (name) => {
             if (!name) return '';
@@ -291,6 +333,7 @@
             return d.toLocaleDateString('th-TH', { year: 'numeric', month: 'long', day: 'numeric' });
         };
 
+        // ==================== Print Helper (ฟังก์ชันกลาง ป้องกัน XSS และแก้ตารางพิมพ์) ====================
         const printReferralSlip = (patientData, agencyLabel, setModal) => {
             const w = window.open('', '_blank');
             if (!w) {
@@ -464,6 +507,8 @@
             w.document.close();
         };
 
+        // ==================== Reusable UI Components ====================
+        // Icon component ที่ไม่ขัดแย้งกับ Virtual DOM ของ React
         const Icon = ({ name, size = 20, className = "", color }) => {
             const ref = useRef(null);
             useEffect(() => {
@@ -518,11 +563,11 @@
                         <p className="text-gray-700 mb-6 whitespace-pre-line text-sm leading-relaxed">{modal.message}</p>
                         <div className="flex justify-end gap-3">
                             {modal.onConfirm && (
-                                <button disabled={busy} onClick={close} className="px-4 py-2 rounded border bg-gray-100 hover:bg-gray-200 disabled:opacity-50">
+                                <button disabled={busy} onClick={close} className="px-4 py-2 rounded-lg border bg-gray-100 hover:bg-gray-200 disabled:opacity-50">
                                     {modal.cancelText || "ยกเลิก"}
                                 </button>
                             )}
-                            <button disabled={busy} onClick={confirm} className={`px-4 py-2 rounded text-white disabled:opacity-50 ${modal.danger ? 'bg-red-600 hover:bg-red-700' : 'bg-blue-600 hover:bg-blue-700'}`}>
+                            <button disabled={busy} onClick={confirm} className={`px-4 py-2 rounded-lg text-white disabled:opacity-50 ${modal.danger ? 'bg-red-600 hover:bg-red-700' : 'bg-blue-600 hover:bg-blue-700'}`}>
                                 {busy ? "กำลังดำเนินการ..." : (modal.confirmText || "ตกลง")}
                             </button>
                         </div>
@@ -531,6 +576,7 @@
             );
         };
 
+        // QR Code กรอกข้อมูลอัตโนมัติ (สร้างภายในเครื่อง 100% ด้วย QRious ไม่ส่งข้อมูลออกภายนอก)
         const PatientAutoFillQR = ({ patient, maskPII }) => {
             const canvasRef = useRef(null);
             const [showQR, setShowQR] = useState(false);
@@ -610,7 +656,7 @@
             }, [showQR, payloadData]);
 
             useEffect(() => {
-                // ซ่อน QR อัตโนมัติทุกครั้งเมื่อสลับคนไข้ (ป้องกันข้อมูลค้างบนหน้าจอ)
+                // ซ่อนและล้าง QR อัตโนมัติทุกครั้งเมื่อสลับคนไข้
                 setShowQR(false);
             }, [patient?.id]);
 
@@ -723,6 +769,7 @@
             );
         };
 
+        // ==================== Login Screen ====================
         const AuthScreen = () => {
             const [agencyCode, setAgencyCode] = useState('');
             const [password, setPassword] = useState('');
@@ -760,13 +807,13 @@
                         <form onSubmit={handleLogin} className="space-y-4">
                             <div>
                                 <label className="block text-xs font-semibold text-gray-500 mb-1">รหัสหน่วยงาน (User ID)</label>
-                                <input type="text" inputMode="numeric" maxLength="5" value={agencyCode} onChange={e => setAgencyCode(e.target.value.replace(/\D/g, ''))} className="w-full p-3 bg-gray-50 border rounded-xl text-lg font-mono" placeholder="เช่น 10700" required />
+                                <input type="text" inputMode="numeric" maxLength="5" value={agencyCode} onChange={e => { setAgencyCode(e.target.value.replace(/\D/g, '')); setError(''); }} className="w-full p-3 bg-gray-50 border rounded-xl text-lg font-mono" placeholder="เช่น 10700" required />
                             </div>
                             <div>
                                 <label className="block text-xs font-semibold text-gray-500 mb-1">รหัสผ่าน (Password)</label>
                                 <div className="relative">
-                                    <input type={showPass ? "text" : "password"} placeholder="กรอกรหัสผ่าน..." value={password} onChange={e => setPassword(e.target.value)} className="w-full p-3 pr-11 bg-gray-50 border rounded-xl text-lg" required />
-                                    <button type="button" onClick={() => setShowPass(s => !s)} className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600" aria-label="แสดง/ซ่อนรหัสผ่าน">
+                                    <input type={showPass ? "text" : "password"} placeholder="กรอกรหัสผ่าน..." value={password} onChange={e => { setPassword(e.target.value); setError(''); }} className="w-full p-3 pr-11 bg-gray-50 border rounded-xl text-lg" required />
+                                    <button type="button" onClick={() => setShowPass(s => !s)} className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 p-1" aria-label="แสดง/ซ่อนรหัสผ่าน">
                                         <Icon name={showPass ? "eye-off" : "eye"} size={18} />
                                     </button>
                                 </div>
@@ -782,6 +829,7 @@
             );
         };
 
+        // ==================== Patient Dashboard (PCU & Super Admin 10700) ====================
         const Dashboard = ({ role, patients, onNew, onSelect, onSelectFoot, onEdit, setModal, agencyCode, agencyName, agenciesMap, selectedDate, setSelectedDate, onSearchTermChange, maskPII }) => {
             const [term, setTerm] = useState('');
             const [agencyFilter, setAgencyFilter] = useState('All');
@@ -792,22 +840,27 @@
             }, [term]);
 
             const filtered = useMemo(() => {
-                let baseList = patients.filter(p => {
+                const rawTerm = term.trim().toLowerCase();
+                const termDigits = rawTerm.replace(/[^0-9]/g, '');
+
+                const baseList = patients.filter(p => {
                     if (p.isDeleted) return false;
-                    if (term.length === 0 && p.status === 'Imported') return false;
+                    if (rawTerm.length === 0 && p.status === 'Imported') return false;
                     if (role === 'HOSPITAL') {
                         return agencyFilter === 'All' || p.referringAgencyCode === agencyFilter;
                     }
                     return p.referringAgencyCode === agencyCode;
                 });
 
-                let queueList = baseList.filter(p => {
-                    const searchStr = (p.part1?.idCard || '') + (p.part1?.name || '');
-                    const matchesTerm = searchStr.toLowerCase().includes(term.toLowerCase());
+                const queueList = baseList.filter(p => {
+                    if (rawTerm.length > 0) {
+                        const idStr = String(p.part1?.idCard || '');
+                        const nameStr = String(p.part1?.name || '').toLowerCase();
+                        const matchId = (termDigits.length > 0 && idStr.includes(termDigits)) || idStr.includes(rawTerm);
+                        return matchId || nameStr.includes(rawTerm);
+                    }
                     const pDateStr = getLocalDateStr(p.createdAt);
-                    const matchesDate = pDateStr === selectedDate;
-                    if (term.length > 0) return matchesTerm;
-                    return matchesDate || p.status === 'Waiting';
+                    return pDateStr === selectedDate || p.status === 'Waiting';
                 });
 
                 queueList.sort((a, b) => {
@@ -981,7 +1034,7 @@
                         <div className="flex-1 flex items-center w-full border rounded px-2 bg-white ring-1 ring-transparent focus-within:ring-blue-500">
                             <Icon name="search" className="text-gray-400"/>
                             <input type="text" value={term} onChange={e => setTerm(e.target.value)} placeholder="ค้นหาประวัติ (ระบุเลขบัตร 13 หลัก เพื่อค้นหาจาก Server)..." className="flex-1 p-2 outline-none text-sm w-full" />
-                            {term && <button onClick={() => setTerm('')} className="text-gray-400 hover:text-gray-600"><Icon name="x" size={14}/></button>}
+                            {term && <button onClick={() => setTerm('')} className="text-gray-400 hover:text-gray-600 p-1"><Icon name="x" size={14}/></button>}
                         </div>
 
                         {(role === 'PCU' || role === 'HOSPITAL') && (
@@ -991,7 +1044,7 @@
                         )}
                     </div>
 
-                    <div className="bg-white rounded-xl shadow-sm border overflow-x-auto">
+                    <div className="bg-white rounded-xl shadow-sm border overflow-x-auto custom-scrollbar">
                         <table className="w-full text-sm text-left whitespace-nowrap">
                             <thead className="bg-gray-50 border-b text-gray-500">
                                 <tr>
@@ -1114,18 +1167,25 @@
             );
         };
 
+        // ==================== PCU Referral Form (Auto-fill by 13-digit ID) ====================
         const PCUForm = ({ onBack, existingPatients, setModal, patientToEdit, agencyCode, agenciesMap, initialId, onSearch, stickyDate, setStickyDate, role }) => {
             const isEditing = !!patientToEdit;
             const isAdmin = role === 'HOSPITAL' || agencyCode === '10700';
             const [selectedAgencyCode, setSelectedAgencyCode] = useState(() => (
                 isEditing ? (patientToEdit.referringAgencyCode || agencyCode) : agencyCode
             ));
-            const defaultForm = { idCard: initialId || '', name: '', gender: '', age: '', dob: '', dxDate: '', dmYears: '', hba1c: '', bp: '', weight: '', height: '', vaRight: '', vaLeft: '', priorExam: 'No', priorExamCount: 0, wheelchair: false };
+            const defaultForm = {
+                idCard: initialId ? String(initialId).replace(/[^0-9]/g, '').slice(0, 13) : '',
+                name: '', gender: '', age: '', dob: '', dxDate: '', dmYears: '',
+                hba1c: '', bp: '', weight: '', height: '', vaRight: '', vaLeft: '',
+                priorExam: 'No', priorExamCount: 0, wheelchair: false
+            };
             const [form, setForm] = useState(isEditing ? { ...defaultForm, ...patientToEdit.part1 } : defaultForm);
             const [showScanner, setShowScanner] = useState(false);
             const [scanStatus, setScanStatus] = useState('');
             const [saving, setSaving] = useState(false);
             const [foundOld, setFoundOld] = useState(false);
+            const [lookupStatus, setLookupStatus] = useState({ state: 'idle', message: '' });
             const [footStatus, setFootStatus] = useState(null);
             const [existingFootExam, setExistingFootExam] = useState(null);
             const lastAutoFilledId = useRef('');
@@ -1156,6 +1216,7 @@
                 }, agLabel, setModal);
             };
 
+            // ระบบเปิดกล้องสแกนเลขบัตรประชาชน 13 หลักด้วย OCR (Tesseract.js)
             useEffect(() => {
                 if (!showScanner) return;
                 let stream = null;
@@ -1273,6 +1334,7 @@
                 }));
             };
 
+            // คำนวณอายุ และระยะเวลาเป็นเบาหวาน (DM Years) จากวันที่ส่งตรวจ + วันเกิด + วันที่วินิจฉัย
             useEffect(() => {
                 const parts = recordDate.split('-').map(Number);
                 if (parts.length !== 3) return;
@@ -1316,51 +1378,171 @@
                 });
             }, [recordDate, form.dob, form.dxDate]);
 
+            // กรอก/วาง/สแกนครบ 13 หลัก -> ค้นหา Firestore และเติมข้อมูลอัตโนมัติทันทีแบบเดิม
+            // (รองรับ Fallback อัตโนมัติกรณีเปิดใช้ Firestore Rules เข้มงวดรายหน่วยงาน)
             useEffect(() => {
-                if (!isEditing && form.idCard && form.idCard.length === 13 && existingPatients) {
-                    if (form.idCard === lastAutoFilledId.current) return;
+                if (isEditing) return;
 
-                    const historyMatches = existingPatients
-                        .filter(p => p.part1?.idCard === form.idCard && !p.isDeleted)
-                        .sort((a, b) => (safeToDate(b.createdAt)?.getTime() || 0) - (safeToDate(a.createdAt)?.getTime() || 0));
+                const cleanId = String(form.idCard || '').replace(/[^0-9]/g, '');
+                if (cleanId.length < 13) {
+                    lastAutoFilledId.current = '';
+                    setFoundOld(false);
+                    setLookupStatus({ state: 'idle', message: '' });
+                    setFootStatus(null);
+                    setExistingFootExam(null);
+                    return;
+                }
 
-                    if (historyMatches.length > 0) {
-                        setFoundOld(true);
-                        const latestRecord = historyMatches[0];
-                        const loadedPart1 = { ...latestRecord.part1 };
-                        if (!loadedPart1.gender && loadedPart1.name) {
-                            loadedPart1.gender = getGenderFromName(loadedPart1.name);
-                        }
-                        setForm(f => ({
-                            ...f,
-                            ...loadedPart1,
-                            idCard: form.idCard,
-                            priorExam: 'Yes',
-                            priorExamCount: parseInt(loadedPart1.priorExamCount || 0, 10) + 1
-                        }));
-                        lastAutoFilledId.current = form.idCard;
-                        if (latestRecord.footExam) {
-                            setFootStatus(latestRecord.footExam.riskLevel);
-                            setExistingFootExam(latestRecord.footExam);
+                if (cleanId === lastAutoFilledId.current) return;
+
+                let cancelled = false;
+                const lookupAndAutoFill = async () => {
+                    setLookupStatus({ state: 'loading', message: 'กำลังค้นหาประวัติเดิมจากฐานข้อมูล...' });
+                    const col = getCollection('patients_referrals');
+                    let matchedDocs = [];
+                    let restrictedByRules = false;
+
+                    // 1) ค้นหาตรงจาก Firestore ด้วยเลขบัตร 13 หลักทันที (เหมือนระบบเดิม)
+                    try {
+                        const snap = await col.where('part1.idCard', '==', cleanId).get();
+                        matchedDocs = snap.docs
+                            .map(d => ({
+                                id: d.id,
+                                ...d.data(),
+                                createdAt: safeToDate(d.data().createdAt) || new Date(0)
+                            }))
+                            .filter(p => !p.isDeleted);
+                    } catch (err) {
+                        if (err?.code === 'permission-denied' && role === 'PCU') {
+                            // 2) หากเปิดใช้ Firestore Rules เข้มงวดแล้ว ให้ค้นเฉพาะในหน่วยงานตัวเองแทนและแจ้งให้ชัดเจน
+                            restrictedByRules = true;
+                            try {
+                                const snap = await col
+                                    .where('referringAgencyCode', '==', agencyCode)
+                                    .where('part1.idCard', '==', cleanId)
+                                    .get();
+                                matchedDocs = snap.docs
+                                    .map(d => ({
+                                        id: d.id,
+                                        ...d.data(),
+                                        createdAt: safeToDate(d.data().createdAt) || new Date(0)
+                                    }))
+                                    .filter(p => !p.isDeleted);
+                            } catch (err2) {
+                                if (cancelled) return;
+                                console.error('PCU fallback lookup error:', err2);
+                                setFoundOld(false);
+                                setLookupStatus({
+                                    state: 'error',
+                                    message: err2?.code === 'failed-precondition'
+                                        ? 'ต้องสร้าง Composite Index ใน Firebase สำหรับการค้นหาเลขบัตรภายในหน่วยงาน'
+                                        : `ค้นหาประวัติไม่สำเร็จ: ${err2.message}`
+                                });
+                                return;
+                            }
                         } else {
-                            setFootStatus(null);
-                            setExistingFootExam(null);
+                            if (cancelled) return;
+                            console.error('ID lookup error:', err);
+                            setFoundOld(false);
+                            setLookupStatus({
+                                state: 'error',
+                                message: `ค้นหาประวัติไม่สำเร็จ: ${err.message}`
+                            });
+                            return;
                         }
-                    } else {
+                    }
+
+                    if (cancelled) return;
+
+                    // เสริมจากข้อมูลที่โหลดค้างอยู่ในหน้าจอเผื่อกรณีเพิ่งบันทึกสดๆ
+                    if (matchedDocs.length === 0 && existingPatients) {
+                        matchedDocs = existingPatients
+                            .filter(p => p.part1?.idCard === cleanId && !p.isDeleted)
+                            .map(p => ({ ...p, createdAt: safeToDate(p.createdAt) || new Date(0) }));
+                    }
+
+                    lastAutoFilledId.current = cleanId;
+
+                    if (matchedDocs.length === 0) {
                         setFoundOld(false);
                         setFootStatus(null);
                         setExistingFootExam(null);
+                        setLookupStatus({
+                            state: restrictedByRules ? 'warning' : 'not_found',
+                            message: restrictedByRules
+                                ? `ไม่พบเลขบัตรนี้ในรหัสหน่วยงาน ${agencyCode} (กฎ PDPA บล็อกการดึงข้ามหน่วยงาน — หากนำเข้าเป็น IMPORT หรือเลข 0 หาย กรุณาตรวจในบัญชี 10700)`
+                                : 'ไม่พบประวัติเดิมสำหรับเลขบัตรนี้ (สามารถกรอกข้อมูลผู้ป่วยใหม่ได้เลย)'
+                        });
+                        return;
                     }
-                } else if (form.idCard.length < 13) {
-                    lastAutoFilledId.current = '';
-                    setFoundOld(false);
-                    setFootStatus(null);
-                    setExistingFootExam(null);
-                }
-            }, [form.idCard, existingPatients, isEditing]);
+
+                    // เรียงจากใหม่ไปเก่า และเติมข้อมูลที่ขาดจากประวัติรอบเก่ากว่า
+                    matchedDocs.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+                    const latestRecord = matchedDocs[0];
+                    const mergedPart1 = {};
+                    for (let i = matchedDocs.length - 1; i >= 0; i--) {
+                        const p1 = matchedDocs[i].part1 || {};
+                        Object.keys(p1).forEach(k => {
+                            if (p1[k] !== undefined && p1[k] !== null && p1[k] !== '') {
+                                mergedPart1[k] = p1[k];
+                            }
+                        });
+                    }
+                    if (!mergedPart1.gender && mergedPart1.name) {
+                        mergedPart1.gender = getGenderFromName(mergedPart1.name);
+                    }
+
+                    const prevCount = Math.max(
+                        ...matchedDocs.map(d => parseInt(d.part1?.priorExamCount || 0, 10) || 0),
+                        0
+                    );
+                    const hasCompletedExam = matchedDocs.some(d => d.status === 'Completed');
+
+                    setFoundOld(true);
+                    setForm(prev => ({
+                        ...defaultForm,
+                        ...mergedPart1,
+                        idCard: cleanId,
+                        priorExam: (mergedPart1.priorExam === 'Yes' || hasCompletedExam || prevCount > 0) ? 'Yes' : prev.priorExam,
+                        priorExamCount: prevCount > 0 ? prevCount + 1 : (hasCompletedExam ? 1 : prev.priorExamCount)
+                    }));
+
+                    const srcCode = latestRecord.referringAgencyCode || '-';
+                    if (isAdmin && srcCode && srcCode !== 'IMPORT' && allAgenciesMap[srcCode]) {
+                        setSelectedAgencyCode(srcCode);
+                    }
+
+                    const latestWithFoot = matchedDocs.find(d => d.footExam);
+                    if (latestWithFoot?.footExam) {
+                        setFootStatus(latestWithFoot.footExam.riskLevel || null);
+                        setExistingFootExam(latestWithFoot.footExam);
+                    } else {
+                        setFootStatus(null);
+                        setExistingFootExam(null);
+                    }
+
+                    const srcName = allAgenciesMap[srcCode] || srcCode;
+                    const srcDate = latestRecord.createdAt && latestRecord.createdAt.getTime() > 0
+                        ? latestRecord.createdAt.toLocaleDateString('th-TH')
+                        : '-';
+                    const agencyNote = (role === 'PCU' && srcCode !== agencyCode)
+                        ? ` (ดึงข้ามจากหน่วย: ${srcName})`
+                        : ` (หน่วย: ${srcName})`;
+
+                    setLookupStatus({
+                        state: 'found',
+                        message: `พบประวัติเก่าล่าสุดเมื่อ ${srcDate}${agencyNote} — เติมข้อมูลให้อัตโนมัติแล้ว`
+                    });
+                };
+
+                lookupAndAutoFill();
+                return () => { cancelled = true; };
+            }, [form.idCard, isEditing, role, agencyCode]);
 
             const save = async () => {
-                if (!form.idCard || form.idCard.length !== 13 || !form.name.trim()) {
+                const cleanId = String(form.idCard || '').replace(/[^0-9]/g, '');
+                const cleanName = String(form.name || '').trim();
+                if (cleanId.length !== 13 || !cleanName) {
                     setModal({ visible: true, title: "ข้อมูลไม่ครบ", message: "กรุณากรอกเลขบัตรประชาชน 13 หลัก และชื่อ-สกุลให้ครบถ้วน" });
                     return;
                 }
@@ -1368,18 +1550,19 @@
                 const parts = recordDate.split('-').map(Number);
                 const now = new Date();
                 const targetDate = new Date(parts[0], parts[1] - 1, parts[2], now.getHours(), now.getMinutes(), now.getSeconds());
+                const payloadPart1 = { ...form, idCard: cleanId, name: cleanName };
 
                 if (!isEditing && existingPatients) {
                     const duplicate = existingPatients.find(p => {
                         if (p.isDeleted || p.status === 'Imported') return false;
-                        if (p.part1?.idCard !== form.idCard) return false;
+                        if (p.part1?.idCard !== cleanId) return false;
                         return getLocalDateStr(p.createdAt) === recordDate;
                     });
                     if (duplicate) {
                         setModal({
                             visible: true,
                             title: "ไม่สามารถบันทึกได้",
-                            message: `ผู้ป่วยรายนี้ (${form.name}) มีรายการส่งตัวในวันที่เลือก (${recordDate}) แล้ว`
+                            message: `ผู้ป่วยรายนี้ (${cleanName}) มีรายการส่งตัวในวันที่เลือก (${recordDate}) แล้ว`
                         });
                         return;
                     }
@@ -1390,13 +1573,13 @@
                     const collection = getCollection('patients_referrals');
                     if (isEditing) {
                         await collection.doc(patientToEdit.id).update({
-                            part1: form,
+                            part1: payloadPart1,
                             createdAt: targetDate,
                             ...(isAdmin && selectedAgencyCode ? { referringAgencyCode: selectedAgencyCode } : {})
                         });
                     } else {
                         await collection.add({
-                            part1: form,
+                            part1: payloadPart1,
                             referringAgencyCode: isAdmin ? (selectedAgencyCode || agencyCode) : agencyCode,
                             createdAt: targetDate,
                             status: 'Waiting',
@@ -1420,16 +1603,16 @@
 
             return (
                 <div className="max-w-4xl mx-auto animate-fade-in pb-20">
-                    <button onClick={onBack} className="text-gray-500 mb-4 flex items-center gap-1"><Icon name="arrow-left" size={16}/> ยกเลิก</button>
+                    <button onClick={onBack} className="text-gray-500 mb-4 flex items-center gap-1 hover:text-gray-800"><Icon name="arrow-left" size={16}/> ยกเลิก</button>
                     <div className="bg-white rounded-2xl shadow-xl border border-green-100 overflow-hidden">
                         <div className="bg-green-600 p-4 text-white flex items-center justify-between">
                             <div className="flex items-center gap-2"><Icon name="file-text" className="text-white"/><h2 className="font-bold">{isEditing ? 'แก้ไขข้อมูล' : 'แบบฟอร์มส่งตัว'}</h2></div>
                             <div className="flex items-center gap-2">
-                                <button onClick={handlePrint} className="bg-white/20 hover:bg-white/30 text-white px-2 py-1 rounded text-xs flex items-center gap-1"><Icon name="printer" size={14}/> พิมพ์ใบ</button>
+                                <button onClick={handlePrint} className="bg-white/20 hover:bg-white/30 text-white px-2.5 py-1 rounded text-xs flex items-center gap-1"><Icon name="printer" size={14}/> พิมพ์ใบ</button>
                                 {footStatus && <div className="bg-white/20 px-2 py-1 rounded text-xs font-bold flex items-center gap-1"><Icon name="footprints" size={12}/> {footStatus.split(' ')[0]}</div>}
                             </div>
                         </div>
-                        <div className="p-6 space-y-4">
+                        <div className="p-4 sm:p-6 space-y-4">
                             <div className="bg-blue-50 p-4 rounded-xl border border-blue-200">
                                 <label className="block text-xs font-bold text-blue-900 mb-1 flex items-center gap-2"><Icon name="calendar" size={16}/> วันที่ส่งตรวจ (Date)</label>
                                 <input type="date" value={recordDate} onChange={e => { setRecordDate(e.target.value); setStickyDate(e.target.value); }} className="w-full p-2 border rounded-lg text-lg font-semibold text-gray-700 cursor-pointer bg-white" />
@@ -1446,29 +1629,55 @@
                                 </div>
                             )}
 
-                            <div className={`p-4 rounded-xl border ${foundOld ? 'bg-green-50 border-green-300' : 'bg-gray-50 border-gray-200'}`}>
+                            <div className={`p-4 rounded-xl border transition-colors ${foundOld ? 'bg-green-50 border-green-300' : 'bg-gray-50 border-gray-200'}`}>
                                 <label className="block text-xs font-bold text-gray-700 mb-1">เลขบัตรประชาชน 13 หลัก *</label>
                                 <div className="flex gap-2">
                                     <div className="relative flex-1">
                                         <input
                                             type="text"
                                             inputMode="numeric"
-                                            maxLength="13"
                                             value={form.idCard}
+                                            placeholder="กรอกหรือวางเลขบัตร 13 หลัก (รองรับขีด -)"
                                             onChange={e => {
-                                                const val = e.target.value.replace(/[^0-9]/g, '');
-                                                setForm({ ...form, idCard: val });
-                                                if (val.length === 13 && onSearch) onSearch(val);
+                                                // ไม่ใส่ maxLength เพื่อให้วางเลขที่มีขีด เช่น 3-3301-00871-54-4 ได้ครบ 13 หลัก
+                                                const val = e.target.value.replace(/[^0-9]/g, '').slice(0, 13);
+                                                setForm(prev => ({ ...prev, idCard: val }));
+                                                if (onSearch) onSearch(val.length === 13 ? val : '');
                                             }}
-                                            className="w-full p-2 border rounded-lg text-lg font-mono"
+                                            className="w-full p-2 border rounded-lg text-lg font-mono pr-24 bg-white"
                                             disabled={isEditing}
                                         />
-                                        {foundOld && !isEditing && <span className="absolute right-2 top-2 text-green-700 text-xs font-bold bg-green-100 px-2 py-1 rounded">มีประวัติเก่า</span>}
+                                        {foundOld && !isEditing && (
+                                            <span className="absolute right-2 top-1/2 -translate-y-1/2 text-green-700 text-xs font-bold bg-green-100 px-2 py-1 rounded">มีประวัติเก่า</span>
+                                        )}
                                     </div>
-                                    <button onClick={() => setShowScanner(true)} className="bg-blue-600 text-white px-3 rounded-lg flex items-center gap-1 text-sm whitespace-nowrap shadow hover:bg-blue-700 transition-all"><Icon name="camera" size={16}/> สแกน/ถ่าย</button>
+                                    <button type="button" onClick={() => setShowScanner(true)} disabled={isEditing} className="bg-blue-600 text-white px-3 rounded-lg flex items-center gap-1 text-sm whitespace-nowrap shadow hover:bg-blue-700 transition-all disabled:opacity-50"><Icon name="camera" size={16}/> สแกน/ถ่าย</button>
                                 </div>
+
+                                {!isEditing && lookupStatus.state !== 'idle' && (
+                                    <div className={`mt-2 text-xs font-bold px-3 py-2 rounded-lg flex items-start gap-2 ${
+                                        lookupStatus.state === 'loading' ? 'bg-blue-50 text-blue-700 border border-blue-200' :
+                                        lookupStatus.state === 'found' ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' :
+                                        lookupStatus.state === 'warning' ? 'bg-orange-50 text-orange-800 border border-orange-200' :
+                                        lookupStatus.state === 'error' ? 'bg-red-50 text-red-700 border border-red-200' :
+                                        'bg-slate-100 text-slate-600 border border-slate-200'
+                                    }`}>
+                                        <Icon
+                                            name={
+                                                lookupStatus.state === 'loading' ? 'loader' :
+                                                lookupStatus.state === 'found' ? 'check-circle' :
+                                                lookupStatus.state === 'warning' || lookupStatus.state === 'error' ? 'alert-triangle' :
+                                                'info'
+                                            }
+                                            size={14}
+                                            className={`mt-0.5 ${lookupStatus.state === 'loading' ? 'animate-spin' : ''}`}
+                                        />
+                                        <span>{lookupStatus.message}</span>
+                                    </div>
+                                )}
+
                                 {form.idCard.length === 13 && !validateThaiID(form.idCard) && (
-                                    <p className="text-xs text-orange-600 font-bold mt-1">* หมายเหตุ: หลักตรวจสอบ (Check digit) ของเลขบัตรอาจไม่ถูกต้อง กรุณาตรวจสอบอีกครั้ง</p>
+                                    <p className="text-xs text-orange-600 font-bold mt-1.5">* หมายเหตุ: หลักตรวจสอบ (Check digit) ของเลขบัตรอาจไม่ถูกต้อง กรุณาตรวจสอบอีกครั้ง</p>
                                 )}
                             </div>
 
@@ -1481,17 +1690,17 @@
                                         <div className="absolute top-2 left-0 w-full text-center text-white text-xs bg-black/50 py-1 z-10">{scanStatus}</div>
                                     </div>
                                     <p className="text-white text-sm mt-4 text-center">วางเฉพาะตัวเลข 13 หลัก ให้อยู่ในกรอบ<br/><span className="text-xs text-gray-400">ระบบจะอ่านเฉพาะตัวเลขเท่านั้น</span></p>
-                                    <button onClick={() => setShowScanner(false)} className="mt-6 text-white bg-red-600 px-8 py-2 rounded-full font-bold hover:bg-red-700 transition-all">ปิดกล้อง</button>
+                                    <button type="button" onClick={() => setShowScanner(false)} className="mt-6 text-white bg-red-600 px-8 py-2 rounded-full font-bold hover:bg-red-700 transition-all">ปิดกล้อง</button>
                                 </div>
                             )}
 
                             <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
                                 <div className="sm:col-span-6">
-                                    <label className="text-xs text-gray-500 mb-1">ชื่อ-สกุล</label>
+                                    <label className="text-xs text-gray-500 mb-1 block">ชื่อ-สกุล</label>
                                     <input type="text" value={form.name || ''} onChange={handleNameChange} className="w-full p-2 border rounded-lg" placeholder="เช่น นายสมชาย ใจดี"/>
                                 </div>
                                 <div className="sm:col-span-2">
-                                    <label className="text-xs text-gray-500 mb-1">เพศ</label>
+                                    <label className="text-xs text-gray-500 mb-1 block">เพศ</label>
                                     <select value={form.gender} onChange={e => setForm({ ...form, gender: e.target.value })} className="w-full p-2 border rounded-lg bg-white">
                                         <option value="">-</option>
                                         <option value="ชาย">ชาย</option>
@@ -1499,23 +1708,23 @@
                                     </select>
                                 </div>
                                 <div className="sm:col-span-2">
-                                    <label className="text-xs text-gray-500 mb-1 text-blue-600">วันเกิด (DOB ค.ศ.)</label>
+                                    <label className="text-xs text-blue-600 mb-1 block">วันเกิด (DOB ค.ศ.)</label>
                                     <input type="date" value={form.dob || ''} onChange={e => setForm({ ...form, dob: e.target.value })} className="w-full p-2 border rounded-lg text-xs"/>
                                     {form.dob && <div className="text-[10px] text-blue-600 mt-1 text-right font-bold">{formatDateTh(form.dob)}</div>}
                                 </div>
                                 <div className="sm:col-span-2">
-                                    <label className="text-xs text-gray-500 mb-1">อายุ (ปี)</label>
+                                    <label className="text-xs text-gray-500 mb-1 block">อายุ (ปี)</label>
                                     <input type="number" min="0" value={form.age || ''} onChange={e => setForm({ ...form, age: e.target.value })} className="w-full p-2 border rounded-lg bg-gray-50"/>
                                 </div>
                                 <div className="sm:col-span-6 sm:col-start-7">
                                     <div className="flex gap-2">
                                         <div className="flex-1">
-                                            <label className="text-xs text-gray-500 mb-1 text-blue-600">วันที่วินิจฉัย (Dx Date)</label>
+                                            <label className="text-xs text-blue-600 mb-1 block">วันที่วินิจฉัย (Dx Date)</label>
                                             <input type="date" value={form.dxDate || ''} onChange={e => setForm({ ...form, dxDate: e.target.value })} className="w-full p-2 border rounded-lg text-xs"/>
                                             {form.dxDate && <div className="text-[10px] text-blue-600 mt-1 text-right font-bold">{formatDateTh(form.dxDate)}</div>}
                                         </div>
                                         <div className="w-1/3">
-                                            <label className="text-xs text-gray-500 mb-1">เป็น DM (ปี/0.ด.)</label>
+                                            <label className="text-xs text-gray-500 mb-1 block">เป็น DM (ปี/0.ด.)</label>
                                             <input type="text" value={form.dmYears || ''} onChange={e => setForm({ ...form, dmYears: e.target.value })} className="w-full p-2 border rounded-lg bg-gray-50" placeholder="เช่น 5 หรือ 0.10"/>
                                         </div>
                                     </div>
@@ -1523,10 +1732,10 @@
                             </div>
 
                             <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                                <div><label className="text-xs text-gray-500 mb-1">HbA1C (%)</label><input type="text" value={form.hba1c || ''} onChange={e => setForm({ ...form, hba1c: e.target.value })} className="w-full p-2 border rounded-lg"/></div>
-                                <div><label className="text-xs text-gray-500 mb-1">BP (mmHg)</label><input type="text" value={form.bp || ''} onChange={e => { let val = e.target.value.replace(/[^0-9]/g, ''); if (val.length > 3) val = val.slice(0, 3) + '/' + val.slice(3); setForm({ ...form, bp: val }); }} className="w-full p-2 border rounded-lg" placeholder="120/80"/></div>
-                                <div><label className="text-xs text-gray-500 mb-1">น้ำหนัก (kg)</label><input type="number" min="0" value={form.weight || ''} onChange={e => setForm({ ...form, weight: e.target.value })} className="w-full p-2 border rounded-lg"/></div>
-                                <div><label className="text-xs text-gray-500 mb-1">ส่วนสูง (cm)</label><input type="number" min="0" value={form.height || ''} onChange={e => setForm({ ...form, height: e.target.value })} className="w-full p-2 border rounded-lg"/></div>
+                                <div><label className="text-xs text-gray-500 mb-1 block">HbA1C (%)</label><input type="text" value={form.hba1c || ''} onChange={e => setForm({ ...form, hba1c: e.target.value })} className="w-full p-2 border rounded-lg"/></div>
+                                <div><label className="text-xs text-gray-500 mb-1 block">BP (mmHg)</label><input type="text" value={form.bp || ''} onChange={e => { let val = e.target.value.replace(/[^0-9]/g, ''); if (val.length > 3) val = val.slice(0, 3) + '/' + val.slice(3); setForm({ ...form, bp: val }); }} className="w-full p-2 border rounded-lg" placeholder="120/80"/></div>
+                                <div><label className="text-xs text-gray-500 mb-1 block">น้ำหนัก (kg)</label><input type="number" min="0" value={form.weight || ''} onChange={e => setForm({ ...form, weight: e.target.value })} className="w-full p-2 border rounded-lg"/></div>
+                                <div><label className="text-xs text-gray-500 mb-1 block">ส่วนสูง (cm)</label><input type="number" min="0" value={form.height || ''} onChange={e => setForm({ ...form, height: e.target.value })} className="w-full p-2 border rounded-lg"/></div>
                             </div>
 
                             <div className="bg-gray-50 p-4 rounded-xl border border-gray-200 space-y-3">
@@ -1552,14 +1761,14 @@
                             <div className="bg-gray-50 p-4 rounded-xl border border-gray-200">
                                 <h3 className="text-sm font-bold text-gray-700 mb-3">ค่าสายตา (Visual Acuity)</h3>
                                 <div className="grid grid-cols-2 gap-3">
-                                    <select value={form.vaRight || ''} onChange={e => setForm({ ...form, vaRight: e.target.value })} className="w-full p-2 border rounded-lg text-sm"><option value="">ขวา (Right)</option>{VA_OPTIONS.map(o => <option key={o}>{o}</option>)}</select>
-                                    <select value={form.vaLeft || ''} onChange={e => setForm({ ...form, vaLeft: e.target.value })} className="w-full p-2 border rounded-lg text-sm"><option value="">ซ้าย (Left)</option>{VA_OPTIONS.map(o => <option key={o}>{o}</option>)}</select>
+                                    <select value={form.vaRight || ''} onChange={e => setForm({ ...form, vaRight: e.target.value })} className="w-full p-2 border rounded-lg text-sm bg-white"><option value="">ขวา (Right)</option>{VA_OPTIONS.map(o => <option key={o}>{o}</option>)}</select>
+                                    <select value={form.vaLeft || ''} onChange={e => setForm({ ...form, vaLeft: e.target.value })} className="w-full p-2 border rounded-lg text-sm bg-white"><option value="">ซ้าย (Left)</option>{VA_OPTIONS.map(o => <option key={o}>{o}</option>)}</select>
                                 </div>
                             </div>
 
                             <div className="flex gap-2">
-                                <button onClick={handlePrint} className="flex-1 bg-gray-600 text-white py-3 rounded-xl font-bold hover:bg-gray-700 flex items-center justify-center gap-2"><Icon name="printer" size={20}/> พิมพ์ใบคัดกรอง</button>
-                                <button onClick={save} disabled={saving} className="flex-[2] bg-green-600 text-white py-3 rounded-xl font-bold hover:bg-green-700 disabled:opacity-60">{saving ? 'กำลังบันทึก...' : 'บันทึกและส่งตรวจตา'}</button>
+                                <button type="button" onClick={handlePrint} className="flex-1 bg-gray-600 text-white py-3 rounded-xl font-bold hover:bg-gray-700 flex items-center justify-center gap-2"><Icon name="printer" size={20}/> พิมพ์ใบคัดกรอง</button>
+                                <button type="button" onClick={save} disabled={saving} className="flex-[2] bg-green-600 text-white py-3 rounded-xl font-bold hover:bg-green-700 disabled:opacity-60">{saving ? 'กำลังบันทึก...' : 'บันทึกและส่งตรวจตา'}</button>
                             </div>
                         </div>
                     </div>
@@ -1567,6 +1776,7 @@
             );
         };
 
+        // ==================== Hospital Eye Examination Form ====================
         const HospitalForm = ({ patient, patients, onBack, onSelectNext, setModal, role, maskPII }) => {
             const isReadOnly = role === 'PCU';
             const createDefaultP2 = () => ({
@@ -1774,7 +1984,7 @@
             return (
                 <div className="flex flex-col lg:flex-row gap-6 pb-20 animate-fade-in">
                     <div className="w-full lg:w-1/3 space-y-4">
-                        <button onClick={onBack} className="text-gray-500 mb-2 flex items-center gap-1"><Icon name="arrow-left" size={16}/> กลับ</button>
+                        <button onClick={onBack} className="text-gray-500 mb-2 flex items-center gap-1 hover:text-gray-800"><Icon name="arrow-left" size={16}/> กลับ</button>
 
                         {!isReadOnly && (
                             <form onSubmit={handleSearchNext} className="bg-white p-3 rounded-xl shadow-sm border border-blue-200 flex gap-2">
@@ -1874,7 +2084,7 @@
                         </div>
                     </div>
 
-                    <div className="w-full lg:w-2/3 bg-white rounded-xl shadow-lg border overflow-hidden p-6 space-y-6">
+                    <div className="w-full lg:w-2/3 bg-white rounded-xl shadow-lg border overflow-hidden p-4 sm:p-6 space-y-6">
                         <fieldset disabled={isReadOnly} className={isReadOnly ? "opacity-80 pointer-events-none" : ""}>
                             <div className="p-4 bg-gray-50 rounded border mb-4">
                                 <p className="font-bold mb-3 text-blue-800">การประเมินเบื้องต้น</p>
@@ -1897,7 +2107,7 @@
                                             </div>
                                         )}
                                     </div>
-                                    <div className="grid grid-cols-2 gap-3 pl-3">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pl-3">
                                         {['hearingUnclear:การได้ยินไม่ชัดเจน', 'cannotSit:นั่งเก้าอี้ตรวจไม่ได้', 'liftEyelids:ต้องช่วยยกหนังตา', 'retinaViewable:พบจอประสาทตา', 'mydriasis:หยอดยาขยายม่านตา'].map(item => {
                                             const [key, label] = item.split(':');
                                             return (
@@ -1969,7 +2179,7 @@
                             </div>
                         </fieldset>
                         {!isReadOnly && (
-                            <button onClick={save} disabled={saving} className="w-full bg-blue-600 text-white py-3 rounded-xl font-bold hover:bg-blue-700 shadow-lg disabled:opacity-60">
+                            <button type="button" onClick={save} disabled={saving} className="w-full bg-blue-600 text-white py-3 rounded-xl font-bold hover:bg-blue-700 shadow-lg disabled:opacity-60">
                                 {saving ? 'กำลังบันทึก...' : 'บันทึกผลการตรวจ'}
                             </button>
                         )}
@@ -1978,9 +2188,83 @@
             );
         };
 
+        // ==================== Admin Tools (Super Admin 10700) ====================
         const AdminHome = ({ onNavigate, setModal, agenciesMap }) => {
             const [selectedPcu, setSelectedPcu] = useState('All');
+            const [repairing, setRepairing] = useState(false);
             const allAgenciesMap = useMemo(() => ({ ...STATIC_PCU_DATA, ...agenciesMap }), [agenciesMap]);
+
+            // สแกนและซ่อมรหัสหน่วยงานที่ขาดเลข 0 นำหน้า + เลขบัตรประชาชนที่มีขีด/ช่องว่าง
+            const handleRepairData = () => {
+                setModal({
+                    visible: true,
+                    title: "ตรวจสอบและซ่อมข้อมูลเก่า",
+                    message: "ระบบจะสแกนข้อมูลทั้งหมดเพื่อแก้ไข:\n1. รหัสหน่วยงานที่ขาดเลข 0 นำหน้า (เช่น 3287 → 03287)\n2. เลขบัตรประชาชนที่มีขีด/ช่องว่างปนอยู่\nพร้อมสรุปจำนวนรายการที่เป็น IMPORT หรือไม่ระบุหน่วยงาน",
+                    confirmText: "เริ่มตรวจสอบและซ่อม",
+                    onConfirm: async () => {
+                        setRepairing(true);
+                        try {
+                            const snap = await getCollection('patients_referrals').get();
+                            const updates = [];
+                            let fixedAgencyCount = 0;
+                            let fixedIdCount = 0;
+                            let importCount = 0;
+
+                            snap.docs.forEach(doc => {
+                                const data = doc.data() || {};
+                                const patch = {};
+                                const rawAgency = data.referringAgencyCode;
+                                const normalizedAgency = normalizeAgencyCode(rawAgency);
+
+                                if (!rawAgency || String(rawAgency).trim().toUpperCase() === 'IMPORT') {
+                                    importCount++;
+                                } else if (rawAgency !== normalizedAgency) {
+                                    patch.referringAgencyCode = normalizedAgency;
+                                    fixedAgencyCount++;
+                                }
+
+                                const rawId = data.part1?.idCard;
+                                if (rawId !== undefined && rawId !== null && rawId !== '') {
+                                    const cleanId = String(rawId).replace(/[^0-9]/g, '');
+                                    if (cleanId.length === 13 && String(rawId) !== cleanId) {
+                                        patch['part1.idCard'] = cleanId;
+                                        fixedIdCount++;
+                                    }
+                                }
+
+                                if (Object.keys(patch).length > 0) {
+                                    updates.push({ ref: doc.ref, patch });
+                                }
+                            });
+
+                            if (updates.length > 0) {
+                                const BATCH_SIZE = 350;
+                                for (let i = 0; i < updates.length; i += BATCH_SIZE) {
+                                    const chunk = updates.slice(i, i + BATCH_SIZE);
+                                    const batch = db.batch();
+                                    chunk.forEach(({ ref, patch }) => batch.update(ref, patch));
+                                    await withRetry(() => batch.commit());
+                                    await sleep(50);
+                                }
+                            }
+
+                            setModal({
+                                visible: true,
+                                title: "สรุปผลการตรวจสอบและซ่อมข้อมูล",
+                                message:
+                                    `ตรวจสอบทั้งหมด: ${snap.docs.length.toLocaleString()} รายการ\n` +
+                                    `• ซ่อมรหัสหน่วยงาน (เติมเลข 0): ${fixedAgencyCount.toLocaleString()} รายการ\n` +
+                                    `• ซ่อมรูปแบบเลขบัตรประชาชน: ${fixedIdCount.toLocaleString()} รายการ\n` +
+                                    `• รายการที่เป็น IMPORT / ไม่ระบุหน่วยงาน: ${importCount.toLocaleString()} รายการ`
+                            });
+                        } catch (e) {
+                            setModal({ visible: true, title: "เกิดข้อผิดพลาด", message: e.message });
+                        } finally {
+                            setRepairing(false);
+                        }
+                    }
+                });
+            };
 
             const handleClearDatabase = () => {
                 const pcuName = selectedPcu === 'All' ? "ทั้งหมดทุกหน่วยงาน" : `${selectedPcu} - ${allAgenciesMap[selectedPcu] || selectedPcu}`;
@@ -1999,14 +2283,15 @@
                                 setModal({ visible: true, title: "ไม่พบข้อมูล", message: "ไม่มีรายการในหน่วยงานที่เลือก" });
                                 return;
                             }
-                            const BATCH_SIZE = 400;
+                            const BATCH_SIZE = 350;
                             for (let i = 0; i < snapshot.docs.length; i += BATCH_SIZE) {
                                 const chunk = snapshot.docs.slice(i, i + BATCH_SIZE);
                                 const batch = db.batch();
                                 chunk.forEach(doc => batch.delete(doc.ref));
                                 await withRetry(() => batch.commit());
+                                await sleep(50);
                             }
-                            setModal({ visible: true, title: "สำเร็จ", message: `ล้างข้อมูลเรียบร้อยจำนวน ${snapshot.docs.length} รายการ` });
+                            setModal({ visible: true, title: "สำเร็จ", message: `ล้างข้อมูลเรียบร้อยจำนวน ${snapshot.docs.length.toLocaleString()} รายการ` });
                         } catch (e) {
                             setModal({ visible: true, title: "เกิดข้อผิดพลาด", message: e.message });
                         }
@@ -2020,25 +2305,29 @@
                     <div className="bg-white p-6 rounded-2xl shadow-lg border border-blue-100">
                         <h2 className="text-2xl font-bold mb-6 flex items-center gap-2 text-gray-800 border-b pb-4"><Icon name="settings" className="text-blue-600"/> Admin Tools</h2>
                         <div className="space-y-4">
-                            <div className="flex items-center justify-between p-4 bg-slate-50 rounded-xl border border-slate-200 hover:bg-slate-100 transition-colors">
+                            <div className="flex items-center justify-between p-4 bg-slate-50 rounded-xl border border-slate-200 hover:bg-slate-100 transition-colors gap-3">
                                 <div><h3 className="font-bold">จัดการข้อมูลรายบุคคล</h3><p className="text-xs text-slate-500">ค้นหา แก้ไข หรือลบประวัติย้อนหลังรายคน</p></div>
-                                <button onClick={() => onNavigate('manage_records')} className="bg-white border border-slate-300 px-4 py-2 rounded-lg font-bold shadow-sm">จัดการ</button>
+                                <button onClick={() => onNavigate('manage_records')} className="bg-white border border-slate-300 px-4 py-2 rounded-lg font-bold shadow-sm whitespace-nowrap">จัดการ</button>
                             </div>
-                            <div className="flex items-center justify-between p-4 bg-blue-50 rounded-xl border border-blue-100">
+                            <div className="flex items-center justify-between p-4 bg-blue-50 rounded-xl border border-blue-100 gap-3">
                                 <div><h3 className="font-bold text-blue-900">จัดการรายชื่อ PCU</h3><p className="text-xs text-blue-700">เพิ่มหน่วยงานใหม่ลงในระบบ</p></div>
-                                <button onClick={() => onNavigate('manage_agencies')} className="bg-white border border-blue-200 text-blue-700 px-4 py-2 rounded-lg font-bold">จัดการ</button>
+                                <button onClick={() => onNavigate('manage_agencies')} className="bg-white border border-blue-200 text-blue-700 px-4 py-2 rounded-lg font-bold whitespace-nowrap">จัดการ</button>
                             </div>
-                            <div className="flex items-center justify-between p-4 bg-yellow-50 rounded-xl border border-yellow-100">
-                                <div><h3 className="font-bold text-yellow-900">นำเข้าข้อมูล CSV</h3><p className="text-xs text-yellow-700">อัปโหลดไฟล์ผู้ป่วยชุดใหญ่ (รองรับหลายพันรายการ)</p></div>
-                                <button onClick={() => onNavigate('import_csv')} className="bg-white border border-yellow-200 text-yellow-700 px-4 py-2 rounded-lg font-bold">นำเข้า</button>
+                            <div className="flex items-center justify-between p-4 bg-yellow-50 rounded-xl border border-yellow-100 gap-3">
+                                <div><h3 className="font-bold text-yellow-900">นำเข้าข้อมูล CSV</h3><p className="text-xs text-yellow-700">อัปโหลดไฟล์ผู้ป่วยชุดใหญ่ (รองรับหลายพันรายการ + เติมเลข 0 อัตโนมัติ)</p></div>
+                                <button onClick={() => onNavigate('import_csv')} className="bg-white border border-yellow-200 text-yellow-700 px-4 py-2 rounded-lg font-bold whitespace-nowrap">นำเข้า</button>
                             </div>
-                            <div className="flex items-center justify-between p-4 bg-pink-50 rounded-xl border border-pink-100">
+                            <div className="flex items-center justify-between p-4 bg-indigo-50 rounded-xl border border-indigo-100 gap-3">
+                                <div><h3 className="font-bold text-indigo-900">ซ่อมรหัสหน่วยงาน (ขาดเลข 0) / เลขบัตร</h3><p className="text-xs text-indigo-700">สแกนแก้เอกสารเก่า เช่น 3287 → 03287 และลบขีดในเลขบัตร</p></div>
+                                <button onClick={handleRepairData} disabled={repairing} className="bg-white border border-indigo-200 text-indigo-700 px-4 py-2 rounded-lg font-bold whitespace-nowrap disabled:opacity-50">{repairing ? 'กำลังซ่อม...' : 'ตรวจสอบ/ซ่อม'}</button>
+                            </div>
+                            <div className="flex items-center justify-between p-4 bg-pink-50 rounded-xl border border-pink-100 gap-3">
                                 <div><h3 className="font-bold text-pink-900">คลินิกตรวจเท้า (Foot Clinic)</h3><p className="text-xs text-pink-700">ดูคิว บันทึก และแก้ไขผลการคัดกรองเท้าทั้งหมด</p></div>
-                                <button onClick={() => onNavigate('foot_dashboard')} className="bg-white border border-pink-200 text-pink-700 px-4 py-2 rounded-lg font-bold">เข้าสู่คลินิกเท้า</button>
+                                <button onClick={() => onNavigate('foot_dashboard')} className="bg-white border border-pink-200 text-pink-700 px-4 py-2 rounded-lg font-bold whitespace-nowrap">เข้าสู่คลินิกเท้า</button>
                             </div>
-                            <div className="flex items-center justify-between p-4 bg-green-50 rounded-xl border border-green-100">
+                            <div className="flex items-center justify-between p-4 bg-green-50 rounded-xl border border-green-100 gap-3">
                                 <div><h3 className="font-bold text-green-900">รายงานและสถิติ</h3><p className="text-xs text-green-700">สรุปผลการตรวจและส่งออกรายงาน</p></div>
-                                <button onClick={() => onNavigate('reports')} className="bg-white border border-green-200 text-green-700 px-4 py-2 rounded-lg font-bold">ดูรายงาน</button>
+                                <button onClick={() => onNavigate('reports')} className="bg-white border border-green-200 text-green-700 px-4 py-2 rounded-lg font-bold whitespace-nowrap">ดูรายงาน</button>
                             </div>
 
                             <div className="p-5 bg-red-50 rounded-2xl border border-red-100 mt-6">
@@ -2057,6 +2346,7 @@
             );
         };
 
+        // ==================== Manage Agencies ====================
         const ManageAgencies = ({ onBack, agenciesMap, setModal }) => {
             const [newCode, setNewCode] = useState('');
             const [newName, setNewName] = useState('');
@@ -2095,8 +2385,8 @@
                         <form onSubmit={handleAdd} className="bg-blue-50 p-4 rounded-xl border border-blue-100 mb-6">
                             <h3 className="font-bold text-blue-800 mb-3">เพิ่มหน่วยงานใหม่</h3>
                             <div className="flex flex-col sm:flex-row gap-3">
-                                <input type="text" value={newCode} onChange={e => setNewCode(e.target.value.replace(/\D/g, ''))} placeholder="รหัส 5 หลัก (เช่น 03277)" className="p-2 border rounded-lg flex-1" maxLength="5"/>
-                                <input type="text" value={newName} onChange={e => setNewName(e.target.value)} placeholder="ชื่อหน่วยงาน (เช่น รพ.สต.บ้าน...)" className="p-2 border rounded-lg flex-[2]"/>
+                                <input type="text" value={newCode} onChange={e => setNewCode(e.target.value.replace(/\D/g, ''))} placeholder="รหัส 5 หลัก (เช่น 03277)" className="p-2 border rounded-lg flex-1 bg-white" maxLength="5"/>
+                                <input type="text" value={newName} onChange={e => setNewName(e.target.value)} placeholder="ชื่อหน่วยงาน (เช่น รพ.สต.บ้าน...)" className="p-2 border rounded-lg flex-[2] bg-white"/>
                                 <button type="submit" disabled={saving} className="bg-blue-600 text-white px-6 py-2 rounded-lg font-bold disabled:opacity-60">{saving ? '...' : 'เพิ่ม'}</button>
                             </div>
                         </form>
@@ -2121,6 +2411,7 @@
             );
         };
 
+        // ==================== Manage Individual Records ====================
         const ManageRecords = ({ onBack, onEditBasic, onEditExam, setModal, agenciesMap, maskPII }) => {
             const [searchTerm, setSearchTerm] = useState('');
             const [results, setResults] = useState([]);
@@ -2149,7 +2440,7 @@
                         if (p.isDeleted === true) return false;
                         const dbId = String(p.part1?.idCard || '').replace(/[^0-9]/g, '');
                         const dbName = String(p.part1?.name || '').toLowerCase();
-                        return dbId.includes(term) || dbName.includes(term);
+                        return (numTerm.length >= 2 && dbId.includes(numTerm)) || dbId.includes(term) || dbName.includes(term);
                     });
                     setResults(filtered);
                     if (filtered.length === 0) {
@@ -2181,7 +2472,7 @@
 
             return (
                 <div className="max-w-5xl mx-auto pb-20 animate-fade-in">
-                    <button onClick={onBack} className="mb-4 text-gray-500 flex gap-1 items-center"><Icon name="arrow-left" size={16}/> กลับ</button>
+                    <button onClick={onBack} className="mb-4 text-gray-500 flex gap-1 items-center hover:text-gray-800"><Icon name="arrow-left" size={16}/> กลับ</button>
                     <div className="bg-white p-6 rounded-xl shadow-lg border mb-6">
                         <h2 className="text-xl font-bold mb-2 flex items-center gap-2"><Icon name="search" className="text-blue-600"/> จัดการรายบุคคล</h2>
                         <p className="text-xs text-gray-500 mb-4">แนะนำกรอกเลขบัตร 13 หลักเพื่อค้นหาตรงทั้งฐานข้อมูล (การค้นด้วยชื่อจำกัดที่ 500 รายการแรกเพื่อประหยัดโควตาและ PDPA)</p>
@@ -2190,24 +2481,31 @@
                             <button disabled={loading} className="bg-blue-600 text-white px-8 py-2 rounded-xl font-bold shadow-md disabled:opacity-60">{loading ? '...' : 'ค้นหา'}</button>
                         </form>
                     </div>
-                    <div className="bg-white rounded-xl shadow-lg overflow-hidden border">
+                    <div className="bg-white rounded-xl shadow-lg overflow-x-auto border custom-scrollbar">
                         <table className="w-full text-sm">
                             <thead className="bg-gray-50 border-b">
-                                <tr><th className="p-4 text-left">ชื่อ-สกุล / ID</th><th className="p-4 text-left">หน่วยงาน</th><th className="p-4 text-right">Action</th></tr>
+                                <tr><th className="p-4 text-left">ชื่อ-สกุล / ID</th><th className="p-4 text-left">หน่วยงาน</th><th className="p-4 text-center">วันที่</th><th className="p-4 text-right">Action</th></tr>
                             </thead>
                             <tbody className="divide-y">
-                                {results.map(p => (
-                                    <tr key={p.id} className="hover:bg-blue-50/30">
-                                        <td className="p-4"><b>{p.part1?.name}</b><div className="text-[11px] text-gray-400 font-mono">{maskIdCard(p.part1?.idCard, maskPII)}</div></td>
-                                        <td className="p-4 text-xs">{allAgenciesMap[p.referringAgencyCode] || p.referringAgencyCode}</td>
-                                        <td className="p-4 text-right">
-                                            <button onClick={() => onEditBasic(p)} className="p-2 text-blue-600" title="แก้ไขข้อมูลทั่วไป"><Icon name="pencil" size={18}/></button>
-                                            <button onClick={() => onEditExam(p)} className="p-2 text-emerald-600" title="ดู/แก้ไขผลตา"><Icon name="eye" size={18}/></button>
-                                            <button onClick={() => handleDelete(p)} className="p-2 text-red-600" title="ลบ"><Icon name="trash-2" size={18}/></button>
-                                        </td>
-                                    </tr>
-                                ))}
-                                {results.length === 0 && <tr><td colSpan="3" className="p-6 text-center text-gray-400">ยังไม่มีผลลัพธ์การค้นหา</td></tr>}
+                                {results.map(p => {
+                                    const dObj = safeToDate(p.createdAt);
+                                    return (
+                                        <tr key={p.id} className="hover:bg-blue-50/30">
+                                            <td className="p-4"><b>{p.part1?.name}</b><div className="text-[11px] text-gray-400 font-mono">{maskIdCard(p.part1?.idCard, maskPII)}</div></td>
+                                            <td className="p-4 text-xs">
+                                                <span className="font-mono bg-gray-100 px-1.5 py-0.5 rounded mr-1">{p.referringAgencyCode || '-'}</span>
+                                                {allAgenciesMap[p.referringAgencyCode] || ''}
+                                            </td>
+                                            <td className="p-4 text-center text-xs text-gray-500">{dObj ? dObj.toLocaleDateString('th-TH') : '-'}</td>
+                                            <td className="p-4 text-right whitespace-nowrap">
+                                                <button onClick={() => onEditBasic(p)} className="p-2 text-blue-600" title="แก้ไขข้อมูลทั่วไป"><Icon name="pencil" size={18}/></button>
+                                                <button onClick={() => onEditExam(p)} className="p-2 text-emerald-600" title="ดู/แก้ไขผลตา"><Icon name="eye" size={18}/></button>
+                                                <button onClick={() => handleDelete(p)} className="p-2 text-red-600" title="ลบ"><Icon name="trash-2" size={18}/></button>
+                                            </td>
+                                        </tr>
+                                    );
+                                })}
+                                {results.length === 0 && <tr><td colSpan="4" className="p-6 text-center text-gray-400">ยังไม่มีผลลัพธ์การค้นหา</td></tr>}
                             </tbody>
                         </table>
                     </div>
@@ -2215,6 +2513,7 @@
             );
         };
 
+        // ==================== Foot Clinic Dashboard ====================
         const FootDashboard = ({ patients, onSelect, agenciesMap, selectedDate, setSelectedDate, onSearchTermChange, maskPII }) => {
             const [term, setTerm] = useState('');
             const [agencyFilter, setAgencyFilter] = useState('All');
@@ -2225,13 +2524,19 @@
             }, [term]);
 
             const filtered = useMemo(() => {
+                const rawTerm = term.trim().toLowerCase();
+                const termDigits = rawTerm.replace(/[^0-9]/g, '');
+
                 let res = patients.filter(p => {
                     if (p.isDeleted || p.status === 'Imported') return false;
-                    const searchStr = (p.part1?.idCard || '') + (p.part1?.name || '');
-                    const matchesTerm = searchStr.toLowerCase().includes(term.toLowerCase());
                     const matchesAgency = agencyFilter === 'All' || p.referringAgencyCode === agencyFilter;
+                    if (rawTerm.length > 0) {
+                        const idStr = String(p.part1?.idCard || '');
+                        const nameStr = String(p.part1?.name || '').toLowerCase();
+                        const matchId = (termDigits.length > 0 && idStr.includes(termDigits)) || idStr.includes(rawTerm);
+                        return matchesAgency && (matchId || nameStr.includes(rawTerm));
+                    }
                     const matchesDate = getLocalDateStr(p.createdAt) === selectedDate;
-                    if (term.length > 0) return matchesAgency && matchesTerm;
                     return matchesAgency && (matchesDate || p.status === 'Waiting');
                 });
 
@@ -2279,6 +2584,7 @@
                         <div className="flex-1 flex items-center w-full border rounded px-2 bg-white">
                             <Icon name="search" className="text-gray-400"/>
                             <input type="text" value={term} onChange={e => setTerm(e.target.value)} placeholder="ค้นหาคนไข้ (เลขบัตร/ชื่อ)..." className="flex-1 p-2 outline-none text-sm w-full" />
+                            {term && <button onClick={() => setTerm('')} className="text-gray-400 hover:text-gray-600 p-1"><Icon name="x" size={14}/></button>}
                         </div>
                     </div>
 
@@ -2287,7 +2593,7 @@
                             <span>รายชื่อผู้ป่วย ({filtered.length})</span>
                             <span className="text-xs font-normal text-pink-600">*ดึงข้อมูลจากทะเบียนกลาง</span>
                         </div>
-                        <div className="overflow-x-auto">
+                        <div className="overflow-x-auto custom-scrollbar">
                             <table className="w-full text-sm text-left">
                                 <thead className="bg-gray-50 text-gray-500 border-b">
                                     <tr>
@@ -2337,6 +2643,7 @@
             );
         };
 
+        // ==================== Foot Exam Form ====================
         const FootForm = ({ patient, patients, onSelectNext, onBack, setModal, maskPII }) => {
             const [form, setForm] = useState(() => mergeFootExam(patient.footExam));
             const [saving, setSaving] = useState(false);
@@ -2593,7 +2900,7 @@
                                 <textarea value={form.remark || ''} onChange={e => setForm({ ...form, remark: e.target.value })} className="w-full bg-gray-50 border rounded-2xl p-4 text-sm outline-none focus:ring-2 focus:ring-pink-500" rows="3" placeholder="ระบุแผล, ตำแหน่ง, หรือข้อเสนอแนะเพิ่มเติม..."></textarea>
                             </div>
 
-                            <button onClick={save} disabled={saving} className="w-full bg-pink-600 hover:bg-pink-700 text-white py-5 rounded-2xl font-bold text-lg shadow-lg shadow-pink-200 flex items-center justify-center gap-2 transition-all active:scale-95 disabled:opacity-60">
+                            <button type="button" onClick={save} disabled={saving} className="w-full bg-pink-600 hover:bg-pink-700 text-white py-5 rounded-2xl font-bold text-lg shadow-lg shadow-pink-200 flex items-center justify-center gap-2 transition-all active:scale-95 disabled:opacity-60">
                                 <Icon name="save" size={22}/> {saving ? 'กำลังบันทึกข้อมูล...' : 'บันทึกผลการประเมิน'}
                             </button>
                         </div>
@@ -2602,6 +2909,7 @@
             );
         };
 
+        // ==================== Bulk CSV Import (Chunked Query + Retry + Normalize Agency) ====================
         const HospitalImport = ({ onBack, setModal }) => {
             const [csvData, setCsvData] = useState(null);
             const [file, setFile] = useState(null);
@@ -2663,8 +2971,7 @@
             const downloadTemplate = () => {
                 const BOM = "\uFEFF";
                 const csvContent = BOM + CSV_HEADERS.join(",") + "\n";
-                const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-                const url = URL.createObjectURL(blob);
+                const url = URL.createObjectURL(new Blob([csvContent], { type: 'text/csv;charset=utf-8;' }));
                 const link = document.createElement("a");
                 link.href = url;
                 link.download = "eyedm_import_template.csv";
@@ -2703,7 +3010,7 @@
             const parseCSV = (text) => {
                 const lines = text.trim().split(/\r?\n/);
                 if (lines.length < 2) throw new Error('ไฟล์ต้องมีอย่างน้อย 2 แถว (หัวตารางและข้อมูล)');
-                const headers = lines[0].replace(/^\uFEFF/, '').split(',').map(h => h.trim());
+                const headers = splitCSVLine(lines[0].replace(/^\uFEFF/, ''));
                 const data = [];
                 let count = 0;
                 let skipped = 0;
@@ -2712,22 +3019,9 @@
                     headerMap[h] = headers.findIndex(header => header.trim().toLowerCase() === h.toLowerCase());
                 });
 
-                const splitCSVLine = (line) => {
-                    const matches = [];
-                    let match;
-                    const regex = /(?:^|,)(?:"([^"]*)"|([^,]*))/g;
-                    while ((match = regex.exec(line))) {
-                        if (match.index === regex.lastIndex) regex.lastIndex++;
-                        const val = match[1] !== undefined ? match[1] : match[2];
-                        matches.push(val ? val.trim() : "");
-                    }
-                    if (matches.length > headers.length) matches.pop();
-                    return matches;
-                };
-
                 for (let i = 1; i < lines.length; i++) {
                     if (!lines[i].trim()) continue;
-                    const values = lines[i].includes('"') ? splitCSVLine(lines[i]) : lines[i].split(',').map(v => v.trim());
+                    const values = splitCSVLine(lines[i]);
                     const patient = {};
                     CSV_HEADERS.forEach(h => {
                         patient[h] = headerMap[h] > -1 ? (values[headerMap[h]] ?? '') : '';
@@ -2766,6 +3060,7 @@
                         const normLastDrR = normalizeDR(patient.lastDrStageR);
                         const normLastDrL = normalizeDR(patient.lastDrStageL);
                         const yearBE = examDate.getFullYear() + 543;
+                        const normAgency = normalizeAgencyCode(patient.agencyCode);
 
                         const importData = {
                             part1: {
@@ -2786,7 +3081,7 @@
                                 priorExam: patient.priorExam,
                                 priorExamCount: patient.priorExamCount
                             },
-                            referringAgencyCode: patient.agencyCode || 'IMPORT',
+                            referringAgencyCode: normAgency,
                             status: (normDrR || normDrL) ? 'Completed' : 'Imported',
                             isDeleted: false,
                             createdAt: examDate,
@@ -2846,12 +3141,12 @@
                 cancelRef.current = false;
 
                 let committedCount = 0;
-                const BATCH_SIZE = 350; // ต่ำกว่าลิมิต 500 ของ Firestore อย่างปลอดภัย
-                const IN_CHUNK_SIZE = 30; // ลิมิตสูงสุดของ Firestore `in` query
-                const QUERY_CONCURRENCY = 3; // จำกัดคำขอที่ค้างพร้อมกันไม่เกิน 3 คำขอ (แก้ Too many outstanding requests.)
+                const BATCH_SIZE = 350;        // ต่ำกว่าลิมิต 500 ต่อ batch ของ Firestore
+                const IN_CHUNK_SIZE = 30;      // ลิมิตสูงสุดของ `in` query ของ Firestore
+                const QUERY_CONCURRENCY = 3;   // จำกัดคำขอพร้อมกันไม่ให้เกินลิมิต Too many outstanding requests.
 
                 try {
-                    const writePlanMap = new Map(); // key = docRef.path -> { docRef, finalData }
+                    const writePlanMap = new Map();
 
                     if (fastMode) {
                         setProgress({ phase: 'preparing', current: 0, total: csvData.length, detail: 'กำลังเตรียมรายการแบบ Fast Mode...' });
@@ -2869,7 +3164,7 @@
                             idChunks.push(uniqueIds.slice(i, i + IN_CHUNK_SIZE));
                         }
 
-                        const existingDocsMap = new Map(); // idCard -> Array<{ ref, id, data, createdAt }>
+                        const existingDocsMap = new Map();
                         let nextChunkIdx = 0;
                         let checkedIds = 0;
 
@@ -2921,7 +3216,7 @@
                         const workers = Array.from({ length: Math.min(QUERY_CONCURRENCY, idChunks.length) }, () => runWorker());
                         await Promise.all(workers);
 
-                        // Phase 2: วางแผนรวมข้อมูลตามลำดับเวลาในหน่วยความจำ (ป้องกันข้อมูลปีเก่า/ซ้ำในไฟล์เดียวกันทับกัน)
+                        // Phase 2: วางแผนรวมข้อมูลตามลำดับเวลาในหน่วยความจำ
                         setProgress({
                             phase: 'preparing',
                             current: 0,
@@ -2949,7 +3244,6 @@
                                 const latestDoc = sortedExisting[0];
                                 const latestData = latestDoc.data;
 
-                                // รวบรวมประวัติ HbA1c แยกตามปี พ.ศ.
                                 const mergedHba1cHistory = { ...(latestData.part1?.hba1c_history || {}) };
                                 sortedExisting.forEach(d => {
                                     if (d.data.part1?.hba1c && !isNaN(d.createdAt.getTime())) {
@@ -2971,8 +3265,9 @@
                                         } else {
                                             payload.createdAt = currDoc.createdAt;
                                         }
-                                        if (existingData.referringAgencyCode && existingData.referringAgencyCode !== 'IMPORT' && payload.referringAgencyCode === 'IMPORT') {
-                                            delete payload.referringAgencyCode;
+                                        const normExistingAgency = normalizeAgencyCode(existingData.referringAgencyCode);
+                                        if (normExistingAgency !== 'IMPORT' && payload.referringAgencyCode === 'IMPORT') {
+                                            payload.referringAgencyCode = normExistingAgency;
                                         }
                                         if (existingData.part1?.dob) { delete payload.part1.dob; delete payload.part1.age; }
                                         if (existingData.part1?.dxDate) { delete payload.part1.dxDate; delete payload.part1.dmYears; }
@@ -2986,7 +3281,7 @@
                                         }
 
                                         const merged = mergeFillMissing(existingData, payload);
-                                        currDoc.data = merged; // อัปเดตในหน่วยความจำเผื่อมีแถวซ้ำถัดไปในไฟล์
+                                        currDoc.data = merged;
                                         writePlanMap.set(currDoc.ref.path, { docRef: currDoc.ref, finalData: merged });
                                     });
                                 } else {
@@ -3019,8 +3314,9 @@
                                             else newCurrentYearData.part1.dmYears = Math.floor(diffMonths / 12).toString();
                                         }
                                     }
-                                    if ((!newCurrentYearData.referringAgencyCode || newCurrentYearData.referringAgencyCode === 'IMPORT') && latestData.referringAgencyCode) {
-                                        newCurrentYearData.referringAgencyCode = latestData.referringAgencyCode;
+                                    const normLatestAgency = normalizeAgencyCode(latestData.referringAgencyCode);
+                                    if ((!newCurrentYearData.referringAgencyCode || newCurrentYearData.referringAgencyCode === 'IMPORT') && normLatestAgency !== 'IMPORT') {
+                                        newCurrentYearData.referringAgencyCode = normLatestAgency;
                                     }
                                     if (!newCurrentYearData.history || (!newCurrentYearData.history.drStageR && !newCurrentYearData.history.hba1c)) {
                                         newCurrentYearData.history = {
@@ -3052,7 +3348,7 @@
                         });
                     }
 
-                    // Phase 3: เขียนลง Firestore ทีละ Batch (350 รายการ/รอบ) แบบเรียงลำดับ พร้อม retry และพักช่วงสั้นๆ
+                    // Phase 3: บันทึกลง Firestore ทีละ Batch (350 รายการ/รอบ)
                     const writeItems = Array.from(writePlanMap.values());
                     if (writeItems.length === 0) {
                         setUploadError('ไม่พบข้อมูลที่ถูกต้องสำหรับนำเข้า');
@@ -3087,7 +3383,6 @@
                             detail: `บันทึกแล้ว ${committedCount.toLocaleString()} / ${writeItems.length.toLocaleString()} รายการ (ชุด ${batchIndex}/${totalBatches})`
                         });
 
-                        // พัก 50ms ระหว่าง batch เพื่อให้คิวการเขียนของ Firestore ว่างสม่ำเสมอ
                         await sleep(50);
                     }
 
@@ -3137,7 +3432,7 @@
                             </div>
 
                             <div className="p-3 bg-blue-50 border border-blue-100 rounded-xl text-xs text-blue-800">
-                                <b>ระบบจัดการไฟล์ขนาดใหญ่:</b> เมื่อไม่ติ๊ก Fast Mode ระบบจะตรวจสอบประวัติเดิมเป็นชุดละ 30 เลขบัตร (ยิงพร้อมกันไม่เกิน 3 คำขอ) และบันทึกทีละ 350 รายการ เพื่อป้องกันข้อผิดพลาด <code>Too many outstanding requests.</code> และไม่ต้องสร้าง Composite Index เพิ่ม
+                                <b>ระบบจัดการไฟล์ขนาดใหญ่:</b> เมื่อไม่ติ๊ก Fast Mode ระบบจะตรวจสอบประวัติเดิมเป็นชุดละ 30 เลขบัตร (ยิงพร้อมกันไม่เกิน 3 คำขอ), เติมเลข <code>0</code> หน้ารหัสหน่วยงานให้ครบ 5 หลักอัตโนมัติ (เช่น <code>3287 → 03287</code>), และบันทึกทีละ 350 รายการ เพื่อป้องกัน <code>Too many outstanding requests.</code>
                             </div>
 
                             {file && !csvData && (
@@ -3201,6 +3496,7 @@
             );
         };
 
+        // ==================== Reports & DM Clinic Dashboard (On-demand .get()) ====================
         const ReportsPage = ({ onBack, backLabel, agenciesMap, agencyCode, maskPII, setModal }) => {
             const [patients, setPatients] = useState([]);
             const [loadingData, setLoadingData] = useState(false);
@@ -3329,9 +3625,11 @@
                 return filteredPatients.filter(p => {
                     if (patientSearch) {
                         const text = patientSearch.toLowerCase();
+                        const textDigits = text.replace(/[^0-9]/g, '');
                         const name = String(p.part1?.name || '').toLowerCase();
                         const idCard = String(p.part1?.idCard || '');
-                        if (!name.includes(text) && !idCard.includes(text)) return false;
+                        const matchId = (textDigits.length > 0 && idCard.includes(textDigits)) || idCard.includes(text);
+                        if (!name.includes(text) && !matchId) return false;
                     }
                     if (eyeStageFilter !== 'All') {
                         if (p.status !== 'Completed' || !p.part2) return false;
@@ -3456,7 +3754,7 @@
                             </div>
                             {agencyCode !== '30000' && (
                                 <>
-                                    <div className="flex gap-3 text-sm">
+                                    <div className="flex gap-3 text-sm flex-wrap">
                                         <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={options.general} onChange={e => setOptions({ ...options, general: e.target.checked })} className="accent-green-600"/> ข้อมูลทั่วไป</label>
                                         <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={options.eye} onChange={e => setOptions({ ...options, eye: e.target.checked })} className="accent-blue-600"/> ตรวจตา</label>
                                         <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={options.foot} onChange={e => setOptions({ ...options, foot: e.target.checked })} className="accent-pink-600"/> ตรวจเท้า</label>
@@ -3466,6 +3764,12 @@
                             )}
                         </div>
                     </div>
+
+                    {loadingData && (
+                        <div className="mb-4 bg-blue-50 border border-blue-200 text-blue-700 px-4 py-3 rounded-xl text-sm font-bold flex items-center gap-2">
+                            <Icon name="loader" size={16} className="animate-spin"/> กำลังดึงข้อมูลรายงานจากฐานข้อมูล...
+                        </div>
+                    )}
 
                     <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6">
                         <div className="bg-white p-4 rounded-xl shadow-sm border border-blue-100 text-center"><div className="text-gray-500 text-xs uppercase mb-1">เป้าหมายทั้งหมด</div><div className="text-3xl font-bold text-blue-600">{stats.total.toLocaleString()}</div></div>
@@ -3495,33 +3799,40 @@
                         </div>
 
                         {(patientSearch || eyeStageFilter !== 'All') && (
-                            <div className="overflow-x-auto rounded-xl border">
-                                <table className="w-full text-sm text-left">
-                                    <thead className="bg-gray-100 text-gray-600">
-                                        <tr>
-                                            <th className="p-3 border-b">เลขบัตร / ชื่อ-สกุล</th>
-                                            <th className="p-3 border-b">หน่วยบริการ</th>
-                                            <th className="p-3 border-b text-center">วันที่ตรวจจริง</th>
-                                            <th className="p-3 border-b text-center">ตาขวา (OD)</th>
-                                            <th className="p-3 border-b text-center">ตาซ้าย (OS)</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody className="divide-y bg-white">
-                                        {searchablePatientList.slice(0, 50).map((p, idx) => (
-                                            <tr key={idx} className="hover:bg-gray-50">
-                                                <td className="p-3">
-                                                    <div className="font-bold text-slate-800">{p.part1?.name || '-'}</div>
-                                                    <div className="text-xs text-gray-400 font-mono">{maskIdCard(p.part1?.idCard, maskPII)}</div>
-                                                </td>
-                                                <td className="p-3 text-xs text-blue-600">{allAgenciesMap[p.referringAgencyCode] || p.referringAgencyCode}</td>
-                                                <td className="p-3 text-center text-xs text-gray-500">{p.examinedAt ? p.examinedAt.toLocaleDateString('th-TH') : '-'}</td>
-                                                <td className="p-3 text-center"><span className="bg-blue-50 text-blue-700 px-2 py-1 rounded text-xs font-bold">{p.part2?.drStageR || '-'}</span></td>
-                                                <td className="p-3 text-center"><span className="bg-orange-50 text-orange-700 px-2 py-1 rounded text-xs font-bold">{p.part2?.drStageL || '-'}</span></td>
+                            <div className="space-y-2">
+                                <div className="overflow-x-auto rounded-xl border custom-scrollbar">
+                                    <table className="w-full text-sm text-left">
+                                        <thead className="bg-gray-100 text-gray-600">
+                                            <tr>
+                                                <th className="p-3 border-b">เลขบัตร / ชื่อ-สกุล</th>
+                                                <th className="p-3 border-b">หน่วยบริการ</th>
+                                                <th className="p-3 border-b text-center">วันที่ตรวจจริง</th>
+                                                <th className="p-3 border-b text-center">ตาขวา (OD)</th>
+                                                <th className="p-3 border-b text-center">ตาซ้าย (OS)</th>
                                             </tr>
-                                        ))}
-                                        {searchablePatientList.length === 0 && <tr><td colSpan="5" className="text-center p-6 text-gray-400">ไม่พบรายชื่อตามเงื่อนไขที่ค้นหา</td></tr>}
-                                    </tbody>
-                                </table>
+                                        </thead>
+                                        <tbody className="divide-y bg-white">
+                                            {searchablePatientList.slice(0, 50).map((p, idx) => (
+                                                <tr key={idx} className="hover:bg-gray-50">
+                                                    <td className="p-3">
+                                                        <div className="font-bold text-slate-800">{p.part1?.name || '-'}</div>
+                                                        <div className="text-xs text-gray-400 font-mono">{maskIdCard(p.part1?.idCard, maskPII)}</div>
+                                                    </td>
+                                                    <td className="p-3 text-xs text-blue-600">{allAgenciesMap[p.referringAgencyCode] || p.referringAgencyCode}</td>
+                                                    <td className="p-3 text-center text-xs text-gray-500">{p.examinedAt ? p.examinedAt.toLocaleDateString('th-TH') : '-'}</td>
+                                                    <td className="p-3 text-center"><span className="bg-blue-50 text-blue-700 px-2 py-1 rounded text-xs font-bold">{p.part2?.drStageR || '-'}</span></td>
+                                                    <td className="p-3 text-center"><span className="bg-orange-50 text-orange-700 px-2 py-1 rounded text-xs font-bold">{p.part2?.drStageL || '-'}</span></td>
+                                                </tr>
+                                            ))}
+                                            {searchablePatientList.length === 0 && <tr><td colSpan="5" className="text-center p-6 text-gray-400">ไม่พบรายชื่อตามเงื่อนไขที่ค้นหา</td></tr>}
+                                        </tbody>
+                                    </table>
+                                </div>
+                                {searchablePatientList.length > 50 && (
+                                    <p className="text-[11px] text-gray-500 text-right">
+                                        แสดง 50 รายการแรกจากทั้งหมด {searchablePatientList.length.toLocaleString()} รายการ — กรุณาพิมพ์คำค้นเพิ่มหรือส่งออก CSV
+                                    </p>
+                                )}
                             </div>
                         )}
                     </div>
@@ -3606,6 +3917,7 @@
             );
         };
 
+        // ==================== Root App Component ====================
         const App = () => {
             const [stickyDate, setStickyDate] = useState(getTodayStr());
             const [user, setUser] = useState(null);
@@ -3704,13 +4016,16 @@
                 });
             }, []);
 
-            const exactSearchId = (globalSearchTerm && /^\d{13}$/.test(globalSearchTerm)) ? globalSearchTerm : null;
+            // รองรับการวางเลขบัตรที่มีขีดหรือช่องว่าง เช่น 3-3301-00871-54-4
+            const trimmedSearch = (globalSearchTerm || '').trim();
+            const searchDigits = trimmedSearch.replace(/[^0-9]/g, '');
+            const exactSearchId = (searchDigits.length === 13 && /^[\d\s-]+$/.test(trimmedSearch)) ? searchDigits : null;
 
             useEffect(() => {
                 if (!user || !role) return;
                 if (view === 'reports' || view === 'dm_clinic_dashboard' || view === 'import_csv') return;
 
-                let unsubs = [];
+                const unsubs = [];
                 const dataMap = new Map();
 
                 const syncData = () => {
@@ -3796,7 +4111,7 @@
             const renderIdleBanner = () => {
                 if (idleWarningSec <= 0) return null;
                 return (
-                    <div className="mb-4 bg-amber-50 border border-amber-300 text-amber-900 px-4 py-2.5 rounded-xl flex items-center justify-between text-xs font-bold animate-fade-in">
+                    <div className="mb-4 bg-amber-50 border border-amber-300 text-amber-900 px-4 py-2.5 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs font-bold animate-fade-in">
                         <span className="flex items-center gap-2">
                             <Icon name="clock" size={16} className="text-amber-600" />
                             ระบบจะออกจากระบบอัตโนมัติใน {idleWarningSec} วินาที เพื่อคุ้มครองข้อมูลผู้ป่วย
@@ -3817,7 +4132,7 @@
                             <h1 className="font-bold text-gray-700 flex items-center gap-2"><Icon name="footprints" size={20} className="text-pink-600"/> EyeDM Foot Clinic</h1>
                             <div className="flex items-center gap-2">
                                 {renderPrivacyToggle()}
-                                <button onClick={() => handleLogout()} className="text-gray-500 hover:text-red-600" title="ออกจากระบบ"><Icon name="log-out" size={18}/></button>
+                                <button onClick={() => handleLogout()} className="text-gray-500 hover:text-red-600 p-1" title="ออกจากระบบ"><Icon name="log-out" size={18}/></button>
                             </div>
                         </nav>
                         {renderIdleBanner()}
@@ -3868,11 +4183,11 @@
                             )}
                             {renderPrivacyToggle()}
                             {role === 'HOSPITAL' && (
-                                <button onClick={() => setView('admin_home')} className={`p-1 rounded-lg transition-colors ${view === 'admin_home' || view === 'manage_records' || view === 'manage_agencies' || view === 'import_csv' ? 'text-blue-600 bg-blue-50' : 'text-gray-500 hover:text-blue-600'}`} title="Admin Tools">
+                                <button onClick={() => setView('admin_home')} className={`p-1.5 rounded-lg transition-colors ${view === 'admin_home' || view === 'manage_records' || view === 'manage_agencies' || view === 'import_csv' ? 'text-blue-600 bg-blue-50' : 'text-gray-500 hover:text-blue-600'}`} title="Admin Tools">
                                     <Icon name="settings" size={18}/>
                                 </button>
                             )}
-                            <button onClick={() => handleLogout()} className="text-gray-500 hover:text-red-600 p-1" title="ออกจากระบบ"><Icon name="log-out" size={18}/></button>
+                            <button onClick={() => handleLogout()} className="text-gray-500 hover:text-red-600 p-1.5" title="ออกจากระบบ"><Icon name="log-out" size={18}/></button>
                         </div>
                     </nav>
 
@@ -3902,7 +4217,8 @@
                                 agenciesMap={agenciesMap}
                                 patients={patients}
                                 onNew={(searchTerm) => {
-                                    setQuickAddId(typeof searchTerm === 'string' && /^\d{13}$/.test(searchTerm) ? searchTerm : '');
+                                    const digits = typeof searchTerm === 'string' ? searchTerm.replace(/[^0-9]/g, '') : '';
+                                    setQuickAddId(digits.length === 13 ? digits : '');
                                     setView('pcu_form');
                                     setSelectedPatient(null);
                                 }}
