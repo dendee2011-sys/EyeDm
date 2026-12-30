@@ -274,19 +274,21 @@
             if (!clean) return null;
             let year, month, day;
 
-            if (clean.includes('-') || (clean.includes('/') && clean.split('/')[0].length === 4)) {
-                const sep = clean.includes('-') ? '-' : '/';
+            const sep = clean.includes('-') ? '-' : (clean.includes('/') ? '/' : '');
+            if (sep) {
                 const parts = clean.split(sep);
                 if (parts.length !== 3) return null;
-                year = parseInt(parts[0], 10);
-                month = parseInt(parts[1], 10) - 1;
-                day = parseInt(parts[2], 10);
-            } else if (clean.includes('/')) {
-                const parts = clean.split('/');
-                if (parts.length !== 3) return null;
-                year = parseInt(parts[2], 10);
-                month = parseInt(parts[1], 10) - 1;
-                day = parseInt(parts[0], 10);
+                if (parts[0].length === 4) {
+                    year = parseInt(parts[0], 10);
+                    month = parseInt(parts[1], 10) - 1;
+                    day = parseInt(parts[2], 10);
+                } else if (parts[2].length === 4) {
+                    day = parseInt(parts[0], 10);
+                    month = parseInt(parts[1], 10) - 1;
+                    year = parseInt(parts[2], 10);
+                } else {
+                    return null;
+                }
             } else if (/^\d{8}$/.test(clean)) {
                 const first4 = parseInt(clean.slice(0, 4), 10);
                 const last4 = parseInt(clean.slice(4, 8), 10);
@@ -4166,6 +4168,25 @@
             const [importLogs, setImportLogs] = useState([]);
             const [loadingLogs, setLoadingLogs] = useState(false);
             const cancelRef = useRef(false);
+            const fileInputRef = useRef(null);
+
+            const runGuarded = (promise, ms = 25000, timeoutMsg = 'คำขอใช้เวลาเกิน 25 วินาที — โควตา Firebase รายวันอาจเต็ม หรืออินเทอร์เน็ตสะดุด') => {
+                let timerId, checkId;
+                const guard = new Promise((_, reject) => {
+                    timerId = setTimeout(() => {
+                        const err = new Error(timeoutMsg);
+                        err.code = 'timeout';
+                        reject(err);
+                    }, ms);
+                    checkId = setInterval(() => {
+                        if (cancelRef.current) reject(new Error('CANCELLED'));
+                    }, 250);
+                });
+                return Promise.race([promise, guard]).finally(() => {
+                    clearTimeout(timerId);
+                    clearInterval(checkId);
+                });
+            };
 
             const loadImportLogs = async () => {
                 setLoadingLogs(true);
@@ -4316,24 +4337,35 @@
                 const reader = new FileReader();
                 reader.onload = (event) => {
                     try {
-                        setParsedRows(parseCSV(event.target.result));
+                        const buffer = event.target.result;
+                        let text = '';
+                        try {
+                            text = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+                        } catch (decodeErr) {
+                            text = new TextDecoder('windows-874').decode(buffer);
+                        }
+                        setParsedRows(parseCSV(text));
                     } catch (error) {
                         setUploadError(error.message);
                     } finally {
                         setLoading(false);
                     }
                 };
-                reader.readAsText(file, 'UTF-8');
+                reader.onerror = () => {
+                    setUploadError('ไม่สามารถอ่านไฟล์ได้ กรุณาตรวจสอบไฟล์แล้วลองใหม่อีกครั้ง');
+                    setLoading(false);
+                };
+                reader.readAsArrayBuffer(file);
             };
 
-            const handleUndoImport = (log) => {
+                        const handleUndoImport = (log) => {
                 setModal({
                     visible: true,
                     title: "ยืนยันย้อนกลับการนำเข้าข้อมูล",
                     danger: true,
                     message:
                         `ต้องการย้อนกลับรอบนำเข้า: ${log.fileName || log.id}\n` +
-                        `• เอกสารที่เพิ่มใหม่ (จะถูกลบออก): ${(log.createdCount || 0).toLocaleString()} รายการ\n` +
+                        `• เอกสารที่เพิ่มใหม่ (จะถูกลบออก/คืนสถานะเดิม): ${(log.createdCount || 0).toLocaleString()} รายการ\n` +
                         `• เอกสารที่เติมข้อมูล (จะคืนค่าเดิม): ${(log.updatedCount || 0).toLocaleString()} รายการ\n\n` +
                         `ระบบจะคืนข้อมูลของรอบนี้กลับเป็นสภาพก่อนนำเข้าครับ`,
                     confirmText: "ยืนยันย้อนกลับ",
@@ -4342,19 +4374,28 @@
                         setLoading(true);
                         setUploadError('');
                         cancelRef.current = false;
+                        let undone = 0;
+
                         try {
-                            const itemsSnap = await getCollection('import_logs')
-                                .doc(log.id)
-                                .collection('items')
-                                .get();
+                            setProgress({
+                                phase: 'uploading',
+                                current: 0,
+                                total: 0,
+                                detail: 'กำลังโหลดรายการสำหรับย้อนกลับ...'
+                            });
+
+                            const itemsSnap = await runGuarded(
+                                getCollection('import_logs').doc(log.id).collection('items').get(),
+                                25000,
+                                'โหลดประวัติการนำเข้าเกิน 25 วินาที — โควตา Read อาจเต็ม หรืออินเทอร์เน็ตสะดุด'
+                            );
                             const entries = [];
                             itemsSnap.docs.forEach(d => {
                                 (d.data()?.entries || []).forEach(entry => entries.push(entry));
                             });
 
                             const col = getCollection('patients_referrals');
-                            const BATCH_SIZE = 300;
-                            let undone = 0;
+                            const BATCH_SIZE = 200;
 
                             for (let i = 0; i < entries.length; i += BATCH_SIZE) {
                                 if (cancelRef.current) throw new Error('CANCELLED');
@@ -4364,6 +4405,8 @@
                                     const ref = col.doc(entry.docId);
                                     if (entry.action === 'create') {
                                         batch.delete(ref);
+                                    } else if (entry.action === 'restore' && entry.before) {
+                                        batch.set(ref, entry.before);
                                     } else if (entry.action === 'update' && entry.before) {
                                         const restorePatch = {};
                                         Object.keys(entry.before).forEach(k => {
@@ -4380,15 +4423,27 @@
                                     total: entries.length,
                                     detail: `กำลังย้อนกลับ ${undone.toLocaleString()} / ${entries.length.toLocaleString()} รายการ...`
                                 });
-                                await withRetry(() => batch.commit(), 4, () => cancelRef.current);
+                                await withRetry(
+                                    () => runGuarded(
+                                        batch.commit(),
+                                        25000,
+                                        'ย้อนกลับชุดข้อมูลเกิน 25 วินาที — โควตา Write อาจเต็ม หรืออินเทอร์เน็ตสะดุด'
+                                    ),
+                                    4,
+                                    () => cancelRef.current
+                                );
                                 undone += slice.length;
                                 await sleep(40);
                             }
 
-                            await getCollection('import_logs').doc(log.id).update({
-                                undone: true,
-                                undoneAt: new Date()
-                            });
+                            await withTimeout(
+                                getCollection('import_logs').doc(log.id).update({
+                                    undone: true,
+                                    undoneAt: new Date()
+                                }),
+                                25000,
+                                'อัปเดตสถานะประวัติการนำเข้าเกิน 25 วินาที'
+                            );
                             invalidatePatientCache();
                             await loadImportLogs();
 
@@ -4398,9 +4453,15 @@
                                 message: `ย้อนกลับการนำเข้าข้อมูลรอบ "${log.fileName || log.id}" เรียบร้อยจำนวน ${undone.toLocaleString()} รายการ`
                             });
                         } catch (e) {
-                            setUploadError(e.message === 'CANCELLED' ? 'ยกเลิกการย้อนกลับแล้ว' : `ย้อนกลับไม่สำเร็จ: ${e.message}`);
+                            if (undone > 0) invalidatePatientCache();
+                            if (e.message === 'CANCELLED') {
+                                setUploadError(`ยกเลิกการย้อนกลับแล้ว${undone > 0 ? ` (ย้อนกลับไปแล้ว ${undone.toLocaleString()} รายการ)` : ''}`);
+                            } else {
+                                setUploadError(`ย้อนกลับไม่สำเร็จ${undone > 0 ? ` (ย้อนกลับไปแล้ว ${undone.toLocaleString()} รายการ)` : ''}: ${e.message}`);
+                            }
                         } finally {
                             setLoading(false);
+                            setProgress({ phase: '', current: 0, total: 0, detail: '' });
                         }
                     }
                 });
@@ -4414,14 +4475,70 @@
                 cancelRef.current = false;
 
                 let committedOps = 0;
+                let committedCreated = 0;
+                let committedUpdated = 0;
                 let updatedPatients = 0;
                 let updatedDocs = 0;
                 let newPatients = 0;
                 let skippedCompletePatients = 0;
 
-                const BATCH_SIZE = 350;
+                const BATCH_SIZE = 200;
                 const IN_CHUNK_SIZE = 30;
                 const QUERY_CONCURRENCY = 3;
+
+                const logRef = getCollection('import_logs').doc(`imp_${Date.now()}`);
+                const committedEntries = [];
+                const deletedImportedMap = new Map();
+
+                const buildLogEntry = (op) => {
+                    if (op.writeType === 'set') {
+                        return op.prevDeletedData
+                            ? { docId: op.docRef.id, action: 'restore', before: op.prevDeletedData }
+                            : { docId: op.docRef.id, action: 'create' };
+                    }
+                    const origData = op.origData || {};
+                    const before = {};
+                    Object.keys(op.patch).forEach(k => {
+                        if (k.startsWith('part1.')) {
+                            const sub = k.slice(6);
+                            const prevVal = origData.part1?.[sub];
+                            before[k] = prevVal === undefined ? '__DELETE_FIELD__' : deepCloneKeepDates(prevVal);
+                        } else {
+                            const prevVal = origData[k];
+                            before[k] = prevVal === undefined ? '__DELETE_FIELD__' : deepCloneKeepDates(prevVal);
+                        }
+                    });
+                    return { docId: op.docRef.id, action: 'update', before };
+                };
+
+                const saveImportLog = async (isPartial = false) => {
+                    if (committedEntries.length === 0) return false;
+                    const LOG_CHUNK = 200;
+                    for (let j = 0; j < committedEntries.length; j += LOG_CHUNK) {
+                        await withTimeout(
+                            logRef.collection('items').doc(`chunk_${Math.floor(j / LOG_CHUNK)}`).set({
+                                entries: committedEntries.slice(j, j + LOG_CHUNK)
+                            }),
+                            25000,
+                            'บันทึกรายการ Undo ย่อยเกิน 25 วินาที'
+                        );
+                    }
+                    await withTimeout(
+                        logRef.set({
+                            fileName: (file?.name || 'import.csv') + (isPartial ? ' (บันทึกบางส่วน)' : ''),
+                            createdAt: new Date(),
+                            createdCount: committedCreated,
+                            updatedCount: committedUpdated,
+                            totalOps: committedOps,
+                            undone: false,
+                            partial: isPartial
+                        }),
+                        25000,
+                        'บันทึกประวัติ Undo เกิน 25 วินาที'
+                    );
+                    await loadImportLogs();
+                    return true;
+                };
 
                 try {
                     const csvById = new Map();
@@ -4494,14 +4611,24 @@
                             const chunk = idChunks[idx];
 
                             const qSnap = await withRetry(
-                                () => collection.where('part1.idCard', 'in', chunk).get(),
+                                () => runGuarded(
+                                    collection.where('part1.idCard', 'in', chunk).get(),
+                                    25000,
+                                    'ตรวจสอบประวัติเดิมเกิน 25 วินาที — โควตา Read อาจเต็ม หรืออินเทอร์เน็ตสะดุด'
+                                ),
                                 4,
                                 () => cancelRef.current
                             );
 
                             qSnap.docs.forEach(d => {
                                 const dData = d.data() || {};
-                                if (dData.isDeleted === true) return;
+                                if (dData.isDeleted === true) {
+                                    const delCard = normalizeIdCard(dData.part1?.idCard);
+                                    if (delCard && d.id === `${delCard}_imported`) {
+                                        deletedImportedMap.set(delCard, deepCloneKeepDates(dData));
+                                    }
+                                    return;
+                                }
                                 const card = normalizeIdCard(dData.part1?.idCard);
                                 if (!card) return;
                                 const effDate = getEffectiveDate(dData) || new Date(0);
@@ -4543,7 +4670,6 @@
                         const existingList = existingDocsMap.get(idCard) || [];
 
                         if (existingList.length > 0) {
-                            const dbMerged = buildMergedHba1cData(existingList.map(d => d.data));
                             let patientModified = false;
 
                             existingList.forEach(docItem => {
@@ -4571,11 +4697,11 @@
                                 }
 
                                 const docNormalized = normalizeHistoryToFiscalYear(p1?.hba1c_history, p1?.hba1c_dates);
-                                const docHist = { ...(dbMerged.history || {}), ...(docNormalized.history || {}) };
-                                const docDates = { ...(dbMerged.dates || {}), ...(docNormalized.dates || {}) };
+                                const docHist = { ...(docNormalized.history || {}) };
+                                const docDates = { ...(docNormalized.dates || {}) };
 
-                                let histChanged = Object.keys(dbMerged.history || {}).some(fy => !normalizeHba1c(docNormalized.history[fy]));
-                                let datesChanged = Object.keys(dbMerged.dates || {}).some(fy => !docNormalized.dates[fy]);
+                                let histChanged = false;
+                                let datesChanged = false;
 
                                 Object.entries(info.hba1cHistory).forEach(([fy, val]) => {
                                     const existingVal = normalizeHba1c(docHist[fy]);
@@ -4687,7 +4813,8 @@
                                 createdAt: null,
                                 importedAt: today
                             };
-                            writeOps.push({ writeType: 'set', docRef: newDocRef, data: newPayload });
+                            const prevDeletedData = deletedImportedMap.get(idCard) || null;
+                            writeOps.push({ writeType: 'set', docRef: newDocRef, data: newPayload, prevDeletedData });
                             newPatients++;
                         }
                     });
@@ -4702,29 +4829,7 @@
                         return;
                     }
 
-                    const logRef = getCollection('import_logs').doc(`imp_${Date.now()}`);
-                    const logEntries = [];
-                    writeOps.forEach(op => {
-                        if (op.writeType === 'set') {
-                            logEntries.push({ docId: op.docRef.id, action: 'create' });
-                        } else if (op.writeType === 'update') {
-                            const origData = op.origData || {};
-                            const before = {};
-                            Object.keys(op.patch).forEach(k => {
-                                if (k.startsWith('part1.')) {
-                                    const sub = k.slice(6);
-                                    const prevVal = origData.part1?.[sub];
-                                    before[k] = prevVal === undefined ? '__DELETE_FIELD__' : deepCloneKeepDates(prevVal);
-                                } else {
-                                    const prevVal = origData[k];
-                                    before[k] = prevVal === undefined ? '__DELETE_FIELD__' : deepCloneKeepDates(prevVal);
-                                }
-                            });
-                            logEntries.push({ docId: op.docRef.id, action: 'update', before });
-                        }
-                    });
-
-                    const totalBatches = Math.ceil(writeOps.length / BATCH_SIZE);
+                                        const totalBatches = Math.ceil(writeOps.length / BATCH_SIZE);
                     for (let i = 0; i < writeOps.length; i += BATCH_SIZE) {
                         if (cancelRef.current) throw new Error('CANCELLED');
                         const batchIndex = Math.floor(i / BATCH_SIZE) + 1;
@@ -4746,7 +4851,21 @@
                             detail: `กำลังบันทึกชุดที่ ${batchIndex} / ${totalBatches} (${committedOps.toLocaleString()} / ${writeOps.length.toLocaleString()} รายการ)...`
                         });
 
-                        await withRetry(() => batch.commit(), 4, () => cancelRef.current);
+                        await withRetry(
+                            () => runGuarded(
+                                batch.commit(),
+                                25000,
+                                'บันทึกชุดข้อมูลเกิน 25 วินาที — โควตา Write ฟรี (20,000/วัน) อาจเต็ม หรืออินเทอร์เน็ตสะดุด'
+                            ),
+                            4,
+                            () => cancelRef.current
+                        );
+
+                        chunk.forEach(op => {
+                            committedEntries.push(buildLogEntry(op));
+                            if (op.writeType === 'set') committedCreated++;
+                            else committedUpdated++;
+                        });
                         committedOps += chunk.length;
 
                         setProgress({
@@ -4759,22 +4878,9 @@
                         await sleep(50);
                     }
 
+                    let logSaved = false;
                     try {
-                        const LOG_CHUNK = 200;
-                        await logRef.set({
-                            fileName: file?.name || 'import.csv',
-                            createdAt: new Date(),
-                            createdCount: newPatients,
-                            updatedCount: updatedDocs,
-                            totalOps: committedOps,
-                            undone: false
-                        });
-                        for (let i = 0; i < logEntries.length; i += LOG_CHUNK) {
-                            await logRef.collection('items').doc(`chunk_${Math.floor(i / LOG_CHUNK)}`).set({
-                                entries: logEntries.slice(i, i + LOG_CHUNK)
-                            });
-                        }
-                        await loadImportLogs();
+                        logSaved = await saveImportLog(false);
                     } catch (logErr) {
                         console.error('Save import log error:', logErr);
                     }
@@ -4782,6 +4888,7 @@
                     invalidatePatientCache();
                     resetParsed();
                     setFile(null);
+                    if (fileInputRef.current) fileInputRef.current.value = '';
 
                     setModal({
                         visible: true,
@@ -4791,16 +4898,35 @@
                             `• เติมข้อมูลส่วนที่ขาดให้ผู้ป่วยเดิม: ${updatedPatients.toLocaleString()} คน (${updatedDocs.toLocaleString()} เอกสาร)\n` +
                             `• เพิ่มผู้ป่วยใหม่ใน "หน่วยบริการอื่นๆ": ${newPatients.toLocaleString()} คน\n` +
                             `• ข้ามผู้ป่วยที่ข้อมูลครบแล้ว: ${skippedCompletePatients.toLocaleString()} คน\n\n` +
-                            `สามารถกดย้อนกลับ (Undo) ได้จากตารางประวัติด้านล่างครับ`
+                            (logSaved
+                                ? `สามารถกดย้อนกลับ (Undo) ได้จากตารางประวัติด้านล่างครับ`
+                                : `หมายเหตุ: บันทึกประวัติ Undo ไม่สำเร็จ (ข้อมูลนำเข้าถูกบันทึกเรียบร้อยแล้ว)`)
                     });
                 } catch (e) {
-                    if (e.message === 'CANCELLED') {
-                        setUploadError(`ยกเลิกการนำเข้าแล้ว (บันทึกไปแล้ว ${committedOps.toLocaleString()} รายการ)`);
+                    if (committedOps > 0) {
+                        invalidatePatientCache();
+                        let partialLogSaved = false;
+                        try {
+                            partialLogSaved = await saveImportLog(true);
+                        } catch (logErr) {
+                            console.error('Save partial import log error:', logErr);
+                        }
+                        const logNote = partialLogSaved
+                            ? ' (บันทึกประวัติให้แล้ว สามารถกด "ย้อนกลับ" จากตารางด้านล่างได้)'
+                            : ' (หมายเหตุ: บันทึกประวัติ Undo ไม่สำเร็จ อาจติดโควตาหรือเน็ตหลุด)';
+                        if (e.message === 'CANCELLED') {
+                            setUploadError(`ยกเลิกการนำเข้าแล้ว — บันทึกไปแล้ว ${committedOps.toLocaleString()} รายการ${logNote}`);
+                        } else {
+                            setUploadError(`เกิดข้อผิดพลาดระหว่างนำเข้า (บันทึกไปแล้ว ${committedOps.toLocaleString()} รายการ)${logNote}: ${e.message}`);
+                        }
+                    } else if (e.message === 'CANCELLED') {
+                        setUploadError('ยกเลิกการนำเข้าแล้ว (ยังไม่มีการบันทึกข้อมูลลงฐานข้อมูล)');
                     } else {
                         setUploadError(`เกิดข้อผิดพลาดระหว่างนำเข้า: ${e.message}`);
                     }
                 } finally {
                     setLoading(false);
+                    setProgress({ phase: '', current: 0, total: 0, detail: '' });
                 }
             };
 
@@ -4829,8 +4955,9 @@
 
                         <div className="space-y-4">
                             <div className="p-4 bg-yellow-50 rounded-xl border border-yellow-200">
-                                <label className="block text-sm font-bold text-yellow-800 mb-2">เลือกไฟล์ CSV (UTF-8)</label>
+                                <label className="block text-sm font-bold text-yellow-800 mb-2">เลือกไฟล์ CSV (รองรับ UTF-8 และ TIS-620 / Windows-874 อัตโนมัติ)</label>
                                 <input
+                                    ref={fileInputRef}
                                     type="file"
                                     accept=".csv"
                                     disabled={loading}
@@ -4932,6 +5059,22 @@
                                 <Icon name="refresh-cw" size={13} className={loadingLogs ? 'animate-spin' : ''}/> รีเฟรช
                             </button>
                         </div>
+                        {loading && !parsedRows && (
+                            <div className="mb-4 space-y-2 bg-blue-50 p-3 rounded-lg border border-blue-200">
+                                <div className="flex justify-between text-xs font-bold text-blue-800">
+                                    <span>{progress.detail || 'กำลังดำเนินการ...'}</span>
+                                    {progress.total > 0 && <span>{progressPct}%</span>}
+                                </div>
+                                {progress.total > 0 && (
+                                    <div className="w-full bg-white rounded-full h-2.5 overflow-hidden">
+                                        <div className="bg-blue-600 h-2.5 rounded-full transition-all duration-300" style={{ width: `${progressPct}%` }}></div>
+                                    </div>
+                                )}
+                                <button type="button" onClick={() => { cancelRef.current = true; }} className="text-xs text-red-600 font-bold hover:underline">
+                                    ยกเลิกการทำงาน
+                                </button>
+                            </div>
+                        )}
 
                         {importLogs.length === 0 ? (
                             <p className="text-sm text-slate-400 text-center py-4">ยังไม่มีประวัติการนำเข้าข้อมูล</p>
